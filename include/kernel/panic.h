@@ -1,3 +1,12 @@
+/*
+ * Copyright (c) 2026 José Francisco Nunes Marcondes
+ *
+ * This file is part of Cruzeiro OS,
+ * developed under the Cruzeiro Open Computing Project (COCP).
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 #pragma once
 
 /* Seleção condicional da estrutura de registradores de acordo com a arquitetura-alvo */

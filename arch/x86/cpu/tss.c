@@ -1,3 +1,12 @@
+/*
+ * Copyright (c) 2026 José Francisco Nunes Marcondes
+ *
+ * This file is part of Cruzeiro OS,
+ * developed under the Cruzeiro Open Computing Project (COCP).
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 #include <arch/x86/tss.h>
 
 extern uint64_t gdt_tss; // Aponta para a entrada da TSS dentro da GDT

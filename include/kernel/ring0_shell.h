@@ -1,3 +1,12 @@
+/*
+ * Copyright (c) 2026 José Francisco Nunes Marcondes
+ *
+ * This file is part of Cruzeiro OS,
+ * developed under the Cruzeiro Open Computing Project (COCP).
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 #pragma once
 
 /* Inicializa o shell de diagnósticos do kernel executado em Ring 0 */
