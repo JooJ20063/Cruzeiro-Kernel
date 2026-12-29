@@ -14,6 +14,7 @@
 /* Tamanho da identidade mapeada na inicialização e máximo de espaços de usuário ativos */
 #define VMM_BOOTSTRAP_MB       16U
 #define VMM_MAX_ADDRESS_SPACES 32U
+#define VMM_MAX_MAP_TARGETS	(VMM_MAX_ADDRESS_SPACES + 1U)
 
 /*
  * Reserva a PDE 1022 (0xFF800000 - 0xFFBFFFFF) para mapeamentos físicos temporários.
@@ -29,6 +30,24 @@ static uint32_t address_spaces[VMM_MAX_ADDRESS_SPACES];
 static uint32_t address_space_count;
 static uint8_t vmm_enabled;
 static uint8_t temp_window_ready;
+
+typedef struct vmm_map_target {
+	uint32_t *directory;
+	uint32_t *table;
+	uint32_t new_table_frame;
+} vmm_map_target_t;
+
+_Static_assert(PAGE_SIZE != 0U && (PAGE_SIZE & (PAGE_SIZE -1U)) == 0,
+	"VMM Page must be a nonzero power of two");
+
+_Static_assert(PAGE_SIZE == PMM_FRAME_SIZE,
+	"VMM and PMM page sizes must match");
+
+_Static_assert(PAGE_ENTRIES * sizeof(uint32_t) == PAGE_SIZE,
+	"Page table must occupy exactly one page");
+
+_Static_assert(VMM_MAX_MAP_TARGETS * sizeof(vmm_map_target_t) <= 512U,
+	"VMM transaction exceeds stack budget");
 
 /* Zera um array de inteiros de 32 bits (4 bytes por palavra) */
 static void mem_zero_u32(uint32_t *dst, uint32_t count) {
@@ -243,6 +262,76 @@ static void vmm_temp_unmap_slot(uintptr_t virt_addr) {
 
     table[vmm_table_index(virt_addr)] = 0U;
     vmm_invlpg(virt_addr);
+}
+
+/* Prepare a mapping target without modifying its existing page directory or page table */
+static int vmm_prepare_map_target(
+    vmm_map_target_t *target,
+    uint32_t *directory,
+    uint32_t dir_idx
+) {
+    target->directory = directory;
+    target->table = 0;
+    target->new_table_frame = 0U;
+
+    if (!directory || dir_idx >= PAGE_ENTRIES)
+    {
+	return -1;
+    }
+
+    target->table = vmm_get_table_from_directory(directory, dir_idx);
+
+    if (target->table)
+    {
+	return 0;
+    }
+
+    uint32_t frame = pmm_alloc_table_frame();
+
+    if (target->table)
+    {
+	return 0;
+    }
+
+    frame = pmm_alloc_table_frame();
+
+    if (frame == 0U)
+    {
+	return -1;
+    }
+
+    target->new_table_frame = frame;
+    target->table = (uint32_t *)(uintptr_t)frame;
+
+    mem_zero_u32(target->table, PAGE_ENTRIES);
+
+    return 0;
+}
+
+/*
+ * Release resources acquired during preparation.
+ *
+ * No prepared page table may have been published before caling this funcion.
+*/
+static void vmm_abort_map_targets(
+    vmm_map_target_t *targets,
+    uint32_t count
+) {
+    while (count != 0U) 
+    {
+	--count;
+
+	vmm_map_target_t *target = &targets[count];
+
+	if (target->new_table_frame != 0U)
+	{
+	    pmm_free_table_frame(target->new_table_frame);
+	    target->new_table_frame = 0U;
+	}
+
+	target->table = 0;
+	target->directory = 0;
+    }
 }
 
 /* Mapeia uma página física em um endereço virtual dentro de um diretório de paginação específico */
@@ -1191,48 +1280,97 @@ int vmm_get_page_flags_address_space(
     );
 }
 
-/* Mapeia uma página física no espaço de endereçamento do Kernel e sincroniza com os processos */
+/* Map a page atomically across the kernel and all registerd address spaces.
+ * All potentially failing allocations are performed before publishing any PDE or PTE.
+ * Serialization assumes the current unprocessor kernel and no paging mutations from NMI handlers.
+ */
 int vmm_map_page(
     uintptr_t virt_addr,
     uintptr_t phys_addr,
     uint32_t flags
 ) {
-    int result;
-
-    if (vmm_dir_index(virt_addr) == VMM_TEMP_DIR_INDEX) {
-        return -3;
+    if (vmm_dir_index(virt_addr) == VMM_TEMP_DIR_INDEX)
+    {
+	return -3;
     }
 
-    result = vmm_map_page_in_directory(
-        page_directory,
-        virt_addr,
-        phys_addr,
-        flags
-    );
-
-    if (result != 0) {
-        return result;
+    if ((virt_addr & (PAGE_SIZE - 1U)) != 0U || (phys_addr & (PAGE_SIZE - 1U)) != 0U)
+    {
+	return -2;
     }
 
-    if ((flags & VMM_PAGE_USER) != 0U) {
-        return 0;
+    const uint32_t dir_idx = vmm_dir_index(virt_addr);
+    const uint32_t table_idx = vmm_table_index(virt_addr);
+    const uint32_t page_flags = VMM_PAGE_PRESENT | (flags & (VMM_PAGE_RW | VMM_PAGE_USER));
+    const uint32_t new_pte = ((uint32_t)phys_addr & PAGE_FRAME_MASK) | page_flags;
+
+    vmm_map_target_t targets[VMM_MAX_MAP_TARGETS];
+
+    uint32_t prepared = 0U;
+
+    const uint32_t irq_flags = vmm_irq_save_disable();
+
+    /*
+     * Preserve the existing USER mapping semantics: user mappings affect only
+     * the kernel directory when requested through this interface.
+     */
+    uint32_t target_count = 1U;
+
+    if ((flags & VMM_PAGE_USER) == 0U)
+    {
+	if (address_space_count > VMM_MAX_ADDRESS_SPACES)
+	{
+	    vmm_irq_restore(irq_flags);
+	    return -1;
+	}
+    target_count += address_space_count;
     }
 
-    /* Propaga o novo mapeamento global do Kernel para todos os espaços de endereçamento ativos */
-    for (uint32_t i = 0U;
-         i < address_space_count;
-         ++i) {
-        uint32_t *directory =
-            vmm_directory_from_cr3(address_spaces[i]);
+    /* Phase 1: prepare every target. No existing PDE or PTE is modified here. */
+    for (uint32_t i = 0U; i < target_count; i++)
+    {
+	uint32_t *directory;
 
-        if (vmm_map_page_in_directory(
-                directory,
-                virt_addr,
-                phys_addr,
-                flags) != 0) {
-            return -1;
-        }
+	if (i == 0U)
+	{
+	    directory = page_directory;
+	} else {
+	    vmm_directory_from_cr3(address_spaces[i - 1U]);
+	}
+
+	if (vmm_prepare_map_target(&targets[i], directory, dir_idx) != 0)
+	{
+	    vmm_abort_map_targets(targets, prepared);
+	    vmm_irq_restore(irq_flags);
+	    return -1;
+	}
+
+	prepared++;
     }
+
+    for (uint32_t i = 0U; i < prepared; i++)
+    {
+	vmm_map_target_t *target = &targets[i];
+
+	target->table[table_idx] = new_pte;
+
+	if (target->new_table_frame != 0U)
+	{
+	    target->directory[dir_idx] = (target->new_table_frame & PAGE_FRAME_MASK) | VMM_PAGE_PRESENT | VMM_PAGE_RW;
+	}
+
+	if ((flags & VMM_PAGE_USER) != 0U)
+	{
+	    target->directory[dir_idx] |= VMM_PAGE_USER;
+	}
+    }
+
+    if (vmm_enabled)
+    {
+	vmm_invlpg(virt_addr);
+    }
+
+    vmm_irq_restore(irq_flags);
 
     return 0;
 }
