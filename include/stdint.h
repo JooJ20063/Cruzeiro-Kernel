@@ -44,6 +44,10 @@ typedef int32_t     intptr_t;
 #define UINT32_T __UINT32_MAX__
 #endif
 
+#ifndef UINT32_MAX
+#define UINT32_MAX __UINT32_MAX__
+#endif
+
 #ifndef UINT64_MAX
 #define UINT64_MAX __UINT64_MAX__
 #endif
