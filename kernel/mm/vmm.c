@@ -1,5 +1,6 @@
 #include <kernel/vmm.h>
 #include <kernel/pmm.h>
+#include <kernel/assert.h>
 
 /* Tamanho de página padrão x86 (4KB) e total de entradas por Page Directory/Table */
 #define PAGE_SIZE              0x1000U
@@ -287,13 +288,6 @@ static int vmm_prepare_map_target(
     }
 
     uint32_t frame = pmm_alloc_table_frame();
-
-    if (target->table)
-    {
-	return 0;
-    }
-
-    frame = pmm_alloc_table_frame();
 
     if (frame == 0U)
     {
@@ -1326,6 +1320,9 @@ int vmm_map_page(
     target_count += address_space_count;
     }
 
+    KASSERT(target_count > 0U);
+    KASSERT(target_count <= VMM_MAX_MAP_TARGETS);
+
     /* Phase 1: prepare every target. No existing PDE or PTE is modified here. */
     for (uint32_t i = 0U; i < target_count; i++)
     {
@@ -1335,7 +1332,7 @@ int vmm_map_page(
 	{
 	    directory = page_directory;
 	} else {
-	    vmm_directory_from_cr3(address_spaces[i - 1U]);
+	    directory = vmm_directory_from_cr3(address_spaces[i - 1U]);
 	}
 
 	if (vmm_prepare_map_target(&targets[i], directory, dir_idx) != 0)
@@ -1348,12 +1345,21 @@ int vmm_map_page(
 	prepared++;
     }
 
+    KASSERT(prepared == target_count);
+
     for (uint32_t i = 0U; i < prepared; i++)
     {
 	vmm_map_target_t *target = &targets[i];
 
 	target->table[table_idx] = new_pte;
 
+	KASSERT(target->directory != 0);
+	KASSERT(target->table != 0);
+	if (target->new_table_frame != 0U)
+	{
+	    KASSERT(pmm_is_table_frame(target->new_table_frame));
+	    KASSERT((uintptr_t)target->table == target->new_table_frame);
+	}
 	if (target->new_table_frame != 0U)
 	{
 	    target->directory[dir_idx] = (target->new_table_frame & PAGE_FRAME_MASK) | VMM_PAGE_PRESENT | VMM_PAGE_RW;
