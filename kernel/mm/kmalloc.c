@@ -2,6 +2,8 @@
 #include <kernel/pmm.h>
 #include <kernel/vmm.h>
 #include <kernel/klog.h>
+#include <kernel/assert.h>
+#include <kernel/irq_guard.h>
 
 /* Constantes de alinhamento, tamanho de página e limites do Heap do Kernel */
 #define KMALLOC_ALIGN        16U
@@ -9,6 +11,7 @@
 #define KMALLOC_HEAP_START   0x00C00000U
 #define KMALLOC_HEAP_END     0x01000000U
 #define KMALLOC_MIN_SPLIT    32U
+#define KMALLOC_HEAP_PAGES   ((KMALLOC_HEAP_END - KMALLOC_HEAP_START) / KMALLOC_PAGE_SIZE)
 
 /* Marcadores de integridade e poison bytes para detecção de corrupção/uso de memória livre */
 #define KMALLOC_MAGIC        0x4B484541U
@@ -30,6 +33,11 @@ typedef struct kmalloc_block {
 /* Limite atual de páginas mapeadas e ponteiro inicial do heap */
 static uintptr_t heap_limit;
 static kmalloc_block_t *heap_head;
+static uint8_t kheap_check_locked(void);
+
+/* One frame address per possible heap page. Bounded BSS, not task stack.
+ * Access is serialized by the outer allocator IRQ guard in this UP kernel. */
+static uint32_t heap_pending_frames[KMALLOC_HEAP_PAGES];
 
 /* Arredonda um valor para cima para o múltiplo de alinhamento especificado */
 static uint32_t align_up(uint32_t value, uint32_t align) {
@@ -71,7 +79,7 @@ static void block_init(kmalloc_block_t *blk, uint32_t size, uint8_t free) {
     blk->prev = 0;
 }
 
-_Static_assert((KMALLOC_ALIGN & (KMALLOC_ALIGN - 1U)) == 0U,
+_Static_assert(KMALLOC_ALIGN != 0U && (KMALLOC_ALIGN & (KMALLOC_ALIGN - 1U)) == 0U,
 	"KMALLOC_ALIGN must be a power of two"
 );
 
@@ -86,6 +94,16 @@ _Static_assert(KMALLOC_HEAP_START % KMALLOC_ALIGN == 0U,
 _Static_assert(KMALLOC_HEAP_END % KMALLOC_PAGE_SIZE == 0U,
 	"Heap end must be page aligned"
 );
+
+_Static_assert(KMALLOC_PAGE_SIZE == VMM_PAGE_SIZE &&
+               KMALLOC_PAGE_SIZE == PMM_FRAME_SIZE,
+               "PMM, VMM and heap page sizes must match");
+_Static_assert(KMALLOC_HEAP_START % KMALLOC_PAGE_SIZE == 0U &&
+               KMALLOC_HEAP_END > KMALLOC_HEAP_START,
+               "Heap bounds must describe a nonempty page-aligned range");
+_Static_assert(KMALLOC_HEAP_START / VMM_MAP_BATCH_SPAN ==
+               (KMALLOC_HEAP_END - 1U) / VMM_MAP_BATCH_SPAN,
+               "Current heap must fit within one VMM batch span");
 
 /* Verifica se um ponteiro aponta para um bloco válido no intervalo do heap e sem corrupção de magic */
 static uint8_t block_is_valid(
@@ -330,28 +348,63 @@ static kmalloc_block_t *coalesce_around(kmalloc_block_t *blk) {
     return blk;
 }
 
-/* Requisita novos frames ao PMM e realiza o mapeamento no VMM para expandir o limite do Heap */
-static int map_heap_pages(uint32_t bytes_needed) {
-    uintptr_t new_limit = heap_limit;
-    uintptr_t end_needed = heap_limit + bytes_needed;
+/*
+ * Grow the backing store transactionally. No old mapping or heap metadata
+ * changes until all data frames and page tables have been prepared.
+ * The caller holds the IRQ guard until the linked-list update is complete.
+ */
+static int map_heap_pages(uint32_t bytes_needed)
+{
+    KASSERT(heap_limit >= KMALLOC_HEAP_START);
+    KASSERT(heap_limit <= KMALLOC_HEAP_END);
+    KASSERT((heap_limit & (KMALLOC_PAGE_SIZE - 1U)) == 0U);
 
-    if (end_needed > KMALLOC_HEAP_END) return -1; // Ultrapassa o limite do Heap do Kernel
-
-    while (new_limit < end_needed) {
-        uint32_t frame = pmm_alloc_frame();
-        if (!frame) return -1;
-
-        if (vmm_map_page(new_limit, frame, VMM_PAGE_RW) != 0) {
-            pmm_free_frame(frame);
-            return -1;
-        }
-
-        mem_zero((uint8_t *)new_limit, KMALLOC_PAGE_SIZE);
-        new_limit += KMALLOC_PAGE_SIZE;
+    const uintptr_t old_limit = heap_limit;
+    if (bytes_needed == 0U ||
+        (bytes_needed & (KMALLOC_PAGE_SIZE - 1U)) != 0U ||
+        bytes_needed > KMALLOC_HEAP_END - old_limit) {
+        return -1;
     }
 
-    heap_limit = new_limit;
+    const uint32_t pages = bytes_needed / KMALLOC_PAGE_SIZE;
+    KASSERT(pages <= KMALLOC_HEAP_PAGES);
+    const uint32_t before = pmm_free_frame_count();
+    uint32_t acquired = 0U;
+
+    /* Phase 1: acquire everything; failure leaves all old PTEs intact. */
+    while (acquired < pages) {
+        uint32_t frame = pmm_alloc_frame();
+        if (frame == 0U) {
+            goto rollback;
+        }
+        KASSERT((frame & (KMALLOC_PAGE_SIZE - 1U)) == 0U);
+        KASSERT(!pmm_is_table_frame(frame));
+        KASSERT(heap_pending_frames[acquired] == 0U);
+        heap_pending_frames[acquired++] = frame;
+    }
+
+    /* Phase 2: the VMM either publishes the entire range or none of it. */
+    if (vmm_map_pages(old_limit, heap_pending_frames, pages, VMM_PAGE_RW) != 0) {
+        goto rollback;
+    }
+
+    mem_zero((uint8_t *)old_limit, bytes_needed);
+    heap_limit = old_limit + bytes_needed;
+    for (uint32_t i = 0U; i < acquired; ++i) {
+        heap_pending_frames[i] = 0U;
+    }
     return 0;
+
+rollback:
+    while (acquired != 0U) {
+        --acquired;
+        pmm_free_frame(heap_pending_frames[acquired]);
+        heap_pending_frames[acquired] = 0U;
+    }
+    KASSERT(heap_limit == old_limit);
+    KASSERT(pmm_free_frame_count() == before);
+    KASSERT(kheap_check_locked());
+    return -1;
 }
 
 /* Expande o limite do heap mapeando novas páginas para acomodar uma nova alocação */
@@ -369,6 +422,7 @@ static kmalloc_block_t *grow_heap(uint32_t wanted_size) {
 
             last->size += bytes;
             mem_fill((uint8_t *)block_payload(last) + old_size, KMALLOC_POISON_FREE, bytes);
+            KASSERT(kheap_check_locked());
         }
         return last;
     }
@@ -390,6 +444,7 @@ static kmalloc_block_t *grow_heap(uint32_t wanted_size) {
         new_blk->prev = last;
     }
 
+    KASSERT(kheap_check_locked());
     return new_blk;
 }
 
@@ -403,7 +458,7 @@ void kmalloc_init(void) {
  * Aloca um bloco contíguo de memória de no mínimo 'size' bytes.
  * Garante alinhamento a 16 bytes e preenche a área com o padrão KMALLOC_POISON_ALLOC (0xCD).
  */
-void *kmalloc(uint32_t size)
+static void *kmalloc_locked(uint32_t size)
 {
     uint32_t aligned;
 
@@ -411,7 +466,7 @@ void *kmalloc(uint32_t size)
         return 0;
     }
 
-    if (!kheap_check()) {
+    if (!kheap_check_locked()) {
         klog_warn("kmalloc: heap corruption detected");
         return 0;
     }
@@ -444,13 +499,13 @@ void *kmalloc(uint32_t size)
  * Libera um bloco de memória alocado anteriormente por kmalloc.
  * Preenche a área liberada com KMALLOC_POISON_FREE (0xDD) e realiza fusão com vizinhos livres.
  */
-void kfree(void *ptr)
+static void kfree_locked(void *ptr)
 {
     if (!ptr) {
         return;
     }
 
-    if (!kheap_check()) {
+    if (!kheap_check_locked()) {
         klog_warn("kfree: heap corruption detected");
         return;
     }
@@ -481,16 +536,16 @@ void kfree(void *ptr)
  * Redimensiona uma alocação de memória existente para um novo tamanho.
  * Tenta reaproveitar o bloco atual ou realizar fusão com o bloco seguinte antes de realocar.
  */
-void *krealloc(void *ptr, uint32_t size)
+static void *krealloc_locked(void *ptr, uint32_t size)
 {
     uint32_t aligned;
 
     if (!ptr) {
-        return kmalloc(size);
+        return kmalloc_locked(size);
     }
 
     if (size == 0U) {
-        kfree(ptr);
+        kfree_locked(ptr);
         return 0;
     }
 
@@ -498,7 +553,7 @@ void *krealloc(void *ptr, uint32_t size)
         return 0;
     }
 
-    if (!kheap_check()) {
+    if (!kheap_check_locked()) {
         klog_warn("krealloc: heap corruption detected");
         return 0;
     }
@@ -556,7 +611,7 @@ void *krealloc(void *ptr, uint32_t size)
      * If allocation fails, the original allocation
      * must remain valid and unchanged.
      */
-    void *new_ptr = kmalloc(aligned);
+    void *new_ptr = kmalloc_locked(aligned);
 
     if (!new_ptr) {
         return 0;
@@ -568,12 +623,38 @@ void *krealloc(void *ptr, uint32_t size)
         old_size
     );
 
-    kfree(ptr);
+    kfree_locked(ptr);
 
     return new_ptr;
 }
+/* Serialize the complete operation, not only the backing-page update:
+ * publishing the heap limit and list metadata is one indivisible action
+ * for the current uniprocessor scheduler. */
+void *kmalloc(uint32_t size)
+{
+    uintptr_t state = irq_guard_enter();
+    void *ptr = kmalloc_locked(size);
+    irq_guard_leave(state);
+    return ptr;
+}
+
+void kfree(void *ptr)
+{
+    uintptr_t state = irq_guard_enter();
+    kfree_locked(ptr);
+    irq_guard_leave(state);
+}
+
+void *krealloc(void *ptr, uint32_t size)
+{
+    uintptr_t state = irq_guard_enter();
+    void *result = krealloc_locked(ptr, size);
+    irq_guard_leave(state);
+    return result;
+}
+
 /* Retorna o total de bytes ocupados por blocos ativos (excluindo overhead) */
-uint32_t kmalloc_bytes_used(void) {
+static uint32_t kmalloc_bytes_used_locked(void) {
     uint32_t total = 0;
     for (kmalloc_block_t *cur = heap_head; cur; cur = cur->next)
         if (!cur->free) total += cur->size;
@@ -581,7 +662,7 @@ uint32_t kmalloc_bytes_used(void) {
 }
 
 /* Retorna o total de bytes livres disponíveis nos blocos do heap */
-uint32_t kmalloc_bytes_free(void) {
+static uint32_t kmalloc_bytes_free_locked(void) {
     uint32_t total = 0;
     for (kmalloc_block_t *cur = heap_head; cur; cur = cur->next)
         if (cur->free) total += cur->size;
@@ -589,12 +670,12 @@ uint32_t kmalloc_bytes_free(void) {
 }
 
 /* Retorna o tamanho total mapeado do Heap em memória virtual */
-uint32_t kmalloc_bytes_mapped(void) {
+static uint32_t kmalloc_bytes_mapped_locked(void) {
     return heap_limit - KMALLOC_HEAP_START;
 }
 
 /* Retorna o número de blocos (livres e ocupados) na lista do heap */
-uint32_t kmalloc_block_count(void) {
+static uint32_t kmalloc_block_count_locked(void) {
     uint32_t count = 0;
     for (kmalloc_block_t *cur = heap_head; cur; cur = cur->next)
         count++;
@@ -602,7 +683,7 @@ uint32_t kmalloc_block_count(void) {
 }
 
 /* Valida a consistência estrutural e integridade dos ponteiros de toda a cadeia do heap */
-uint8_t kheap_check(void)
+static uint8_t kheap_check_locked(void)
 {
     if (heap_limit < KMALLOC_HEAP_START ||
         heap_limit > KMALLOC_HEAP_END) {
@@ -675,4 +756,44 @@ uint8_t kheap_check(void)
     }
 
     return (uint8_t)(expected == heap_limit);
+}
+
+uint32_t kmalloc_bytes_used(void)
+{
+    uintptr_t state = irq_guard_enter();
+    uint32_t result = kmalloc_bytes_used_locked();
+    irq_guard_leave(state);
+    return result;
+}
+
+uint32_t kmalloc_bytes_free(void)
+{
+    uintptr_t state = irq_guard_enter();
+    uint32_t result = kmalloc_bytes_free_locked();
+    irq_guard_leave(state);
+    return result;
+}
+
+uint32_t kmalloc_block_count(void)
+{
+    uintptr_t state = irq_guard_enter();
+    uint32_t result = kmalloc_block_count_locked();
+    irq_guard_leave(state);
+    return result;
+}
+
+uint32_t kmalloc_bytes_mapped(void)
+{
+    uintptr_t state = irq_guard_enter();
+    uint32_t result = kmalloc_bytes_mapped_locked();
+    irq_guard_leave(state);
+    return result;
+}
+
+uint8_t kheap_check(void)
+{
+    uintptr_t state = irq_guard_enter();
+    uint8_t result = kheap_check_locked();
+    irq_guard_leave(state);
+    return result;
 }

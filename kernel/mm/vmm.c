@@ -47,6 +47,9 @@ _Static_assert(PAGE_SIZE == PMM_FRAME_SIZE,
 _Static_assert(PAGE_ENTRIES * sizeof(uint32_t) == PAGE_SIZE,
 	"Page table must occupy exactly one page");
 
+_Static_assert(PAGE_ENTRIES * PAGE_SIZE == VMM_MAP_BATCH_SPAN,
+    "VMM batch span must match the page table coverage");
+
 _Static_assert(VMM_MAX_MAP_TARGETS * sizeof(vmm_map_target_t) <= 512U,
 	"VMM transaction exceeds stack budget");
 
@@ -1276,35 +1279,47 @@ int vmm_get_page_flags_address_space(
     );
 }
 
-/* Map a page atomically across the kernel and all registerd address spaces.
- * All potentially failing allocations are performed before publishing any PDE or PTE.
- * Serialization assumes the current unprocessor kernel and no paging mutations from NMI handlers.
+/*
+ * Map a contiguous virtual range atomically across the kernel and all
+ * registered address spaces. The range must fit within a single PDE,
+ * as does the current kernel heap. The caller owns the data frames and
+ * keeps the frame array valid and outside the target range until return.
+ * The current UP kernel serializes publication by masking interrupts.
  */
-int vmm_map_page(
+int vmm_map_pages(
     uintptr_t virt_addr,
-    uintptr_t phys_addr,
+    const uint32_t *frames,
+    uint32_t page_count,
     uint32_t flags
 ) {
-    if (vmm_dir_index(virt_addr) == VMM_TEMP_DIR_INDEX)
-    {
-	return -3;
-    }
-
-    if ((virt_addr & (PAGE_SIZE - 1U)) != 0U || (phys_addr & (PAGE_SIZE - 1U)) != 0U)
-    {
-	return -2;
-    }
-
     const uint32_t dir_idx = vmm_dir_index(virt_addr);
     const uint32_t table_idx = vmm_table_index(virt_addr);
-    const uint32_t page_flags = VMM_PAGE_PRESENT | (flags & (VMM_PAGE_RW | VMM_PAGE_USER));
-    const uint32_t new_pte = ((uint32_t)phys_addr & PAGE_FRAME_MASK) | page_flags;
+
+    if (dir_idx == VMM_TEMP_DIR_INDEX) {
+        return -3;
+    }
+    if (!frames || page_count == 0U || dir_idx >= PAGE_ENTRIES ||
+        (virt_addr & (PAGE_SIZE - 1U)) != 0U ||
+        page_count > PAGE_ENTRIES - table_idx) {
+        return -2;
+    }
+
+    const uint32_t page_flags =
+        VMM_PAGE_PRESENT | (flags & (VMM_PAGE_RW | VMM_PAGE_USER));
 
     vmm_map_target_t targets[VMM_MAX_MAP_TARGETS];
 
     uint32_t prepared = 0U;
 
     const uint32_t irq_flags = vmm_irq_save_disable();
+
+    /* Reject invalid input before acquiring or publishing any resources. */
+    for (uint32_t page = 0U; page < page_count; ++page) {
+        if ((frames[page] & (PAGE_SIZE - 1U)) != 0U) {
+            vmm_irq_restore(irq_flags);
+            return -2;
+        }
+    }
 
     /*
      * Preserve the existing USER mapping semantics: user mappings affect only
@@ -1368,7 +1383,10 @@ int vmm_map_page(
     for (uint32_t i = 0U; i < prepared; ++i) {
         vmm_map_target_t *target = &targets[i];
 
-        target->table[table_idx] = new_pte;
+        for (uint32_t page = 0U; page < page_count; ++page) {
+            target->table[table_idx + page] =
+                (frames[page] & PAGE_FRAME_MASK) | page_flags;
+        }
 
         if (target->new_table_frame != 0U) {
             target->directory[dir_idx] =
@@ -1380,14 +1398,27 @@ int vmm_map_page(
         }
     }
 
-    if (vmm_enabled)
-    {
-	vmm_invlpg(virt_addr);
+    if (vmm_enabled) {
+        for (uint32_t page = 0U; page < page_count; ++page) {
+            vmm_invlpg(virt_addr + (uintptr_t)page * PAGE_SIZE);
+        }
     }
 
     vmm_irq_restore(irq_flags);
-
     return 0;
+}
+
+int vmm_map_page(uintptr_t virt_addr, uintptr_t phys_addr, uint32_t flags)
+{
+    if (vmm_dir_index(virt_addr) == VMM_TEMP_DIR_INDEX) {
+        return -3;
+    }
+    if ((phys_addr & (PAGE_SIZE - 1U)) != 0U) {
+        return -2;
+    }
+
+    const uint32_t frame = (uint32_t)phys_addr;
+    return vmm_map_pages(virt_addr, &frame, 1U, flags);
 }
 
 /* Desfaz o mapeamento de uma página virtual no Kernel e propaga a remoção para os espaços ativos */
@@ -1490,7 +1521,7 @@ int vmm_get_page_flags(
  * The caller must keep interrupts disabled and run without user spaces
  * other than the two synthetic directories created by the test.
  */
-static void vmm_test_prepare_oom(uintptr_t va, uint32_t frame)
+static void vmm_test_prepare_oom(uintptr_t va, const uint32_t *frames, uint32_t count)
 {
     const uint32_t initial = pmm_free_frame_count();
     uint32_t held = 0U;
@@ -1517,7 +1548,7 @@ static void vmm_test_prepare_oom(uintptr_t va, uint32_t frame)
     KASSERT(!pmm_is_table_frame(available));
 
     const uint32_t before = pmm_free_frame_count();
-    int result = vmm_map_page(va, frame, VMM_PAGE_RW);
+    int result = vmm_map_pages(va, frames, count, VMM_PAGE_RW);
     KASSERT(result == -1);
     KASSERT(pmm_free_frame_count() == before);
     KASSERT(!pmm_is_table_frame(available));
@@ -1571,7 +1602,19 @@ int vmm_test_transaction(void)
         vmm_directory_from_cr3(b)
     };
     const uint32_t before = pmm_free_frame_count();
-    int result = vmm_map_page(va, frame, VMM_PAGE_RW);
+    const uint32_t frames[] = {frame, replacement};
+    const uint32_t reversed[] = {replacement, frame};
+    const uint32_t invalid[] = {frame, replacement + 1U};
+    int invalid_result = vmm_map_pages(va, invalid, 2U, VMM_PAGE_RW);
+    KASSERT(invalid_result == -2);
+    invalid_result = vmm_map_pages(va + (PAGE_ENTRIES - 1U) * PAGE_SIZE,
+                                   frames, 2U, VMM_PAGE_RW);
+    KASSERT(invalid_result == -2);
+    KASSERT(pmm_free_frame_count() == before);
+    for (uint32_t i = 0U; i < 3U; ++i) {
+        KASSERT(directories[i][idx] == 0U);
+    }
+    int result = vmm_map_pages(va, frames, 2U, VMM_PAGE_RW);
     if (result != 0) {
         for (uint32_t i = 0U; i < 3U; ++i) {
             KASSERT(directories[i][idx] == 0U);
@@ -1585,28 +1628,37 @@ int vmm_test_transaction(void)
     const uint32_t mapped = pmm_free_frame_count();
 
     for (uint32_t i = 0U; i < 3U; ++i) {
-        uint32_t flags = 0U;
-        KASSERT(vmm_translate_address_space(cr3s[i], va) == frame);
-        result = vmm_get_page_flags_address_space(cr3s[i], va, &flags);
-        KASSERT(result == 0);
-        KASSERT(flags == (VMM_PAGE_PRESENT | VMM_PAGE_RW));
+        for (uint32_t page = 0U; page < 2U; ++page) {
+            uintptr_t addr = va + (uintptr_t)page * PAGE_SIZE;
+            uint32_t flags = 0U;
+            KASSERT(vmm_translate_address_space(cr3s[i], addr) == frames[page]);
+            result = vmm_get_page_flags_address_space(cr3s[i], addr, &flags);
+            KASSERT(result == 0);
+            KASSERT(flags == (VMM_PAGE_PRESENT | VMM_PAGE_RW));
+        }
         KASSERT(pmm_is_table_frame(directories[i][idx] & PAGE_FRAME_MASK));
     }
 
     /* Replacing a mapping must neither allocate nor free an existing table. */
-    result = vmm_map_page(va, replacement, 0U);
+    result = vmm_map_pages(va, reversed, 2U, 0U);
     KASSERT(result == 0);
     KASSERT(pmm_free_frame_count() == mapped);
 
     for (uint32_t i = 0U; i < 3U; ++i) {
-        uint32_t flags = 0U;
-        KASSERT(vmm_translate_address_space(cr3s[i], va) == replacement);
-        result = vmm_get_page_flags_address_space(cr3s[i], va, &flags);
-        KASSERT(result == 0);
-        KASSERT(flags == VMM_PAGE_PRESENT);
+        for (uint32_t page = 0U; page < 2U; ++page) {
+            uintptr_t addr = va + (uintptr_t)page * PAGE_SIZE;
+            uint32_t flags = 0U;
+            KASSERT(vmm_translate_address_space(cr3s[i], addr) == reversed[page]);
+            result = vmm_get_page_flags_address_space(cr3s[i], addr, &flags);
+            KASSERT(result == 0);
+            KASSERT(flags == VMM_PAGE_PRESENT);
+        }
     }
 
     result = vmm_unmap_page(va);
+    KASSERT(result == 0);
+    KASSERT(pmm_free_frame_count() == mapped);
+    result = vmm_unmap_page(va + PAGE_SIZE);
     KASSERT(result == 0);
     for (uint32_t i = 0U; i < 3U; ++i) {
         KASSERT(vmm_translate_address_space(cr3s[i], va) == 0U);
@@ -1615,7 +1667,7 @@ int vmm_test_transaction(void)
     KASSERT(pmm_free_frame_count() == before);
 
     /* OOM on the second target; the first prepared table must be reclaimed. */
-    vmm_test_prepare_oom(va, frame);
+    vmm_test_prepare_oom(va, frames, 2U);
     for (uint32_t i = 0U; i < 3U; ++i) {
         KASSERT(directories[i][idx] == 0U);
         KASSERT(vmm_translate_address_space(cr3s[i], va) == 0U);
@@ -1630,9 +1682,10 @@ int vmm_test_transaction(void)
     KASSERT(table != 0);
     const uint32_t old_pte = table[slot];
 
-    vmm_test_prepare_oom(va, replacement);
+    vmm_test_prepare_oom(va, reversed, 2U);
     KASSERT(page_directory[idx] == old_pde);
     KASSERT(table[slot] == old_pte);
+    KASSERT(table[slot + 1U] == 0U);
     KASSERT(vmm_translate_address_space(cr3s[0], va) == frame);
 
     for (uint32_t i = 1U; i < 3U; ++i) {

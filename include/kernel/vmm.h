@@ -18,6 +18,8 @@
 
 /* Tamanho padrão de uma página virtual no x86 (4KB / 4096 bytes) */
 #define VMM_PAGE_SIZE     0x1000U
+/* Maximum aligned virtual span for one batch in the current backend. */
+#define VMM_MAP_BATCH_SPAN 0x00400000U
 
 /*
  * Limites da janela de endereçamento virtual para espaço de usuário em x86 (CZK_x86):
@@ -94,6 +96,11 @@ int vmm_get_page_flags_address_space(
 
 /* Mapeamento, desmapeamento e tradução direta no espaço de endereçamento atual */
 int vmm_map_page(uintptr_t virt_addr, uintptr_t phys_addr, uint32_t flags);
+/* Atomically map a contiguous range within one page table. On failure no
+ * mapping changes; data frames remain owned by the caller. The frame
+ * array must remain valid, immutable and outside the range until return. */
+int vmm_map_pages(uintptr_t virt_addr, const uint32_t *frames,
+                  uint32_t page_count, uint32_t flags);
 int vmm_unmap_page(uintptr_t virt_addr);
 uint8_t vmm_is_mapped(uintptr_t virt_addr);
 uintptr_t vmm_translate(uintptr_t virt_addr);

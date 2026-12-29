@@ -8,6 +8,7 @@
  */
 
 #include <arch/x86/irq.h>
+#include <kernel/irq_guard.h>
 #include <arch/x86/pic.h>
 #include <kernel/vga.h>
 #include <kernel/sched.h>
@@ -16,6 +17,23 @@
 #include <kernel/serial.h>
 #include <kernel/tty.h>
 #include <arch/x86/fpu.h>
+
+/* Nested guards preserve the interrupt-enable state of the caller. */
+uintptr_t irq_guard_enter(void)
+{
+    uintptr_t state;
+    asm volatile ("pushf\npop %0\ncli" : "=r"(state) : : "memory", "cc");
+    return state;
+}
+
+void irq_guard_leave(uintptr_t state)
+{
+    if ((state & (1U << 9)) != 0U) {
+        asm volatile ("sti" : : : "memory");
+    } else {
+        asm volatile ("" : : : "memory");
+    }
+}
 
 /* Portas I/O dos controladores e dispositivos legados x86 */
 #define PIC1_DATA_PORT 0x21
