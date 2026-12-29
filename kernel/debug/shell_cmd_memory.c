@@ -342,3 +342,13 @@ void shell_cmd_tmptest(void) {
     pmm_free_frame(dst_frame);
     pmm_free_frame(src_frame);
 }
+
+void shell_cmd_vmmtrans(void)
+{
+    int result = vmm_test_transaction();
+    if (result == 0) {
+        vga_puts("vmmtrans: MAP REPLACE OOM PRESERVE OK\n");
+    } else {
+        vga_puts("vmmtrans: skipped (test state or insufficient resources)\n");
+    }
+}

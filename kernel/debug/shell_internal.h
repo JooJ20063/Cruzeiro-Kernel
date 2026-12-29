@@ -39,6 +39,7 @@ void shell_cmd_kmalloc_slot(const char *arg);
 void shell_cmd_kfree_slot(const char *arg);
 void shell_cmd_krealloc_slot(const char *arg);
 void shell_cmd_tmptest(void);
+void shell_cmd_vmmtrans(void);
 void shell_memory_init(void);
 
 
