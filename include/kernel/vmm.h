@@ -65,7 +65,8 @@ int vmm_copy_phys(
 );
 int vmm_zero_phys(uintptr_t phys_addr, uint32_t len);
 
-/* Duplicação/Clonagem de faixas virtuais em espaços de endereçamento (ex: implementação de fork) */
+/* Clone a linked, user-accessible kernel template into an inactive new CR3.
+ * On failure, destroy the unfinished address space. Not a fork/COW API. */
 int vmm_clone_user_range(
     uint32_t cr3,
     uintptr_t start,
@@ -73,7 +74,8 @@ int vmm_clone_user_range(
     uint32_t flags
 );
 
-/* Mapeamento e consulta de páginas especificando um CR3 alvo */
+/* Private mapping transfers an exclusive ordinary frame on success only.
+ * The caller remains responsible for the allocation on failure. No alias/COW. */
 int vmm_map_user_page(
     uint32_t cr3,
     uintptr_t virt_addr,
@@ -112,3 +114,6 @@ int vmm_test_transaction(void);
 
 /* Diagnostico Ring 0: ciclo de vida, OOM e limites de CR3. */
 int vmm_test_lifecycle(void);
+
+/* Diagnostico Ring 0: propriedade exclusiva e rollback de claim. */
+int vmm_test_ownership(void);

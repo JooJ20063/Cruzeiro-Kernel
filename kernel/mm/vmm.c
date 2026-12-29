@@ -761,8 +761,10 @@ static void vmm_release_directory(uint32_t target, uint8_t release_user)
                 (VMM_PAGE_PRESENT | VMM_PAGE_USER)) {
                 /* A partially constructed clone owns no user data. */
                 KASSERT(release_user != 0U);
-                KASSERT(!pmm_is_table_frame(pte & PAGE_FRAME_MASK));
-                pmm_free_frame(pte & PAGE_FRAME_MASK);
+                const uint32_t frame = pte & PAGE_FRAME_MASK;
+                KASSERT(pmm_is_user_frame(frame));
+                pmm_free_user_frame(frame);
+                KASSERT(!pmm_is_user_frame(frame));
             }
         }
         pmm_free_table_frame(table_frame);
@@ -1103,105 +1105,121 @@ int vmm_zero_phys(uintptr_t phys_addr, uint32_t len) {
 }
 
 /* Clona uma faixa de memória de espaço de usuário de um processo pai para um novo espaço (fork) */
-int vmm_clone_user_range(
-    uint32_t cr3,
-    uintptr_t start,
-    uintptr_t end,
-    uint32_t flags
-) {
-    uintptr_t page_start;
-    uintptr_t page_end;
-    uint32_t *directory;
-
-    if (cr3 == 0U ||
-        (cr3 & PAGE_FRAME_MASK) == vmm_kernel_cr3() ||
-        start >= end) {
-        return -1;
+/*
+ * Claim the caller's exclusive ordinary frame before exposing it in a
+ * private userspace PTE. Any map failure cancels the claim, leaving data
+ * frame ownership with the caller. Caller holds the IRQ guard.
+ */
+static int vmm_map_owned_user_frame(
+    uint32_t *directory, uintptr_t virt, uint32_t phys, uint32_t flags)
+{
+    if (pmm_claim_user_frame(phys) != 0) {
+        return -4;
     }
 
-    directory =
-        vmm_directory_from_cr3(cr3);
-    page_start =
-        start & ~(uintptr_t)(PAGE_SIZE - 1U);
-    page_end =
-        (end + PAGE_SIZE - 1U) &
-        ~(uintptr_t)(PAGE_SIZE - 1U);
+    int result = vmm_map_page_in_directory(
+        directory, virt, phys, VMM_PAGE_USER | (flags & VMM_PAGE_RW));
+    if (result != 0) {
+        int unclaimed = pmm_unclaim_user_frame(phys);
+        KASSERT(unclaimed == 0);
+        return result;
+    }
 
-    for (uintptr_t addr = page_start;
-         addr < page_end;
-         addr += PAGE_SIZE) {
-        uintptr_t source_phys =
-            vmm_translate_in_directory(
-                page_directory,
-                addr
-            );
-        uint32_t frame;
+    KASSERT(pmm_is_user_frame(phys));
+    return 0;
+}
 
-        if (source_phys == 0U) {
+/*
+ * Legacy linked Ring-3 range clone: source must be explicitly user-accessible
+ * in the kernel and destination must still contain its borrowed supervisor
+ * mapping. Never replace an already-owned private mapping. On allocation
+ * failure the caller must destroy the unfinished new address space, as the
+ * linked-task loader already does.
+ */
+int vmm_clone_user_range(
+    uint32_t cr3, uintptr_t start, uintptr_t end, uint32_t flags)
+{
+    const uint32_t target = cr3 & PAGE_FRAME_MASK;
+    const uint32_t irq = vmm_irq_save_disable();
+    if (target == 0U || target == vmm_kernel_cr3() ||
+        !vmm_address_space_registered(target) ||
+        target == vmm_read_cr3() ||
+        start < PAGE_SIZE || start >= end || end > VMM_USER_MAX_ADDR) {
+        vmm_irq_restore(irq);
+        return -1;
+    }
+    const uintptr_t page_start = start & ~(uintptr_t)(PAGE_SIZE - 1U);
+    const uintptr_t page_end = (end + PAGE_SIZE - 1U) &
+                               ~(uintptr_t)(PAGE_SIZE - 1U);
+    uint32_t *directory = vmm_directory_from_cr3(target);
+
+    /* Validate the whole range before allocating any private pages. */
+    for (uintptr_t addr = page_start; addr < page_end; addr += PAGE_SIZE) {
+        uint32_t src_flags = 0U, dst_flags = 0U;
+        uintptr_t source = vmm_translate_in_directory(page_directory, addr);
+        if (source == 0U ||
+            vmm_get_page_flags_in_directory(page_directory, addr, &src_flags) != 0 ||
+            (src_flags & VMM_PAGE_USER) == 0U ||
+            ((flags & VMM_PAGE_RW) != 0U && (src_flags & VMM_PAGE_RW) == 0U) ||
+            vmm_translate_in_directory(directory, addr) != source ||
+            vmm_get_page_flags_in_directory(directory, addr, &dst_flags) != 0 ||
+            (dst_flags & VMM_PAGE_USER) != 0U) {
+            vmm_irq_restore(irq);
             return -3;
         }
+    }
 
-        frame = pmm_alloc_frame();
+    for (uintptr_t addr = page_start; addr < page_end; addr += PAGE_SIZE) {
+        uintptr_t source = vmm_translate_in_directory(page_directory, addr);
+        uint32_t frame = pmm_alloc_frame();
         if (frame == 0U) {
+            vmm_irq_restore(irq);
             return -4;
         }
-
-        if (vmm_copy_phys(
-                frame,
-                source_phys & PAGE_FRAME_MASK,
-                PAGE_SIZE) != 0) {
+        if (vmm_copy_phys(frame, source & PAGE_FRAME_MASK, PAGE_SIZE) != 0) {
             pmm_free_frame(frame);
+            vmm_irq_restore(irq);
             return -6;
         }
-
-        if (vmm_map_page_in_directory(
-                directory,
-                addr,
-                frame,
-                flags | VMM_PAGE_USER) != 0) {
+        if (vmm_map_owned_user_frame(directory, addr, frame, flags) != 0) {
             pmm_free_frame(frame);
+            vmm_irq_restore(irq);
             return -5;
         }
     }
 
+    vmm_irq_restore(irq);
     return 0;
 }
 
-/* Mapeia uma página física explicitamente no espaço de memória de usuário (Ring 3) do CR3 informado */
+/* A successful private map transfers an exclusive frame to VMM ownership. */
 int vmm_map_user_page(
-    uint32_t cr3,
-    uintptr_t virt_addr,
-    uintptr_t phys_addr,
-    uint32_t flags
-) {
+    uint32_t cr3, uintptr_t virt_addr, uintptr_t phys_addr, uint32_t flags)
+{
     uint32_t target = cr3 & PAGE_FRAME_MASK;
-    uint32_t *directory;
+    const uint32_t irq = vmm_irq_save_disable();
 
-    if (target == 0U ||
-        target == vmm_kernel_cr3() ||
+    if (target == 0U || target == vmm_kernel_cr3() ||
         !vmm_address_space_registered(target)) {
+        vmm_irq_restore(irq);
         return -1;
     }
-
     if ((virt_addr & (PAGE_SIZE - 1U)) != 0U ||
         (phys_addr & (PAGE_SIZE - 1U)) != 0U ||
-        virt_addr < VMM_USER_MIN_ADDR ||
-        virt_addr >= VMM_USER_MAX_ADDR) {
+        virt_addr < VMM_USER_MIN_ADDR || virt_addr >= VMM_USER_MAX_ADDR) {
+        vmm_irq_restore(irq);
         return -2;
     }
 
-    directory = vmm_directory_from_cr3(target);
-
+    uint32_t *directory = vmm_directory_from_cr3(target);
     if (vmm_translate_in_directory(directory, virt_addr) != 0U) {
+        vmm_irq_restore(irq);
         return -3;
     }
-
-    return vmm_map_page_in_directory(
-        directory,
-        virt_addr,
-        phys_addr,
-        VMM_PAGE_USER | (flags & VMM_PAGE_RW)
-    );
+    int result = vmm_map_owned_user_frame(
+        directory, virt_addr, (uint32_t)phys_addr, flags);
+    vmm_irq_restore(irq);
+    return result;
 }
 
 /* Atualiza as permissões de acesso de uma página no espaço de usuário do CR3 fornecido */
@@ -1340,6 +1358,10 @@ int vmm_map_pages(
             vmm_irq_restore(irq_flags);
             return -2;
         }
+        if (pmm_is_user_frame(frames[page])) {
+            vmm_irq_restore(irq_flags);
+            return -4;
+        }
     }
 
     /*
@@ -1360,6 +1382,21 @@ int vmm_map_pages(
 
     KASSERT(target_count > 0U);
     KASSERT(target_count <= VMM_MAX_MAP_TARGETS);
+
+    /* Global supervisor updates must never overwrite private user PTEs. */
+    for (uint32_t i = 1U; i < target_count; ++i) {
+        uint32_t *table = vmm_get_table_from_directory(
+            vmm_directory_from_cr3(address_spaces[i - 1U]), dir_idx);
+        if (table != 0) {
+            for (uint32_t page = 0U; page < page_count; ++page) {
+                if ((table[table_idx + page] & (VMM_PAGE_PRESENT | VMM_PAGE_USER)) ==
+                    (VMM_PAGE_PRESENT | VMM_PAGE_USER)) {
+                    vmm_irq_restore(irq_flags);
+                    return -4;
+                }
+            }
+        }
+    }
 
     const uint32_t free_before = pmm_free_frame_count();
 
@@ -1443,51 +1480,42 @@ int vmm_map_page(uintptr_t virt_addr, uintptr_t phys_addr, uint32_t flags)
 }
 
 /* Desfaz o mapeamento de uma página virtual no Kernel e propaga a remoção para os espaços ativos */
-int vmm_unmap_page(uintptr_t virt_addr) {
+int vmm_unmap_page(uintptr_t virt_addr)
+{
     uint32_t flags = 0U;
     int kernel_result;
 
-    if (vmm_dir_index(virt_addr) == VMM_TEMP_DIR_INDEX) {
-        return -3;
+    if (vmm_dir_index(virt_addr) == VMM_TEMP_DIR_INDEX) return -3;
+    if ((virt_addr & (PAGE_SIZE - 1U)) != 0U) return -2;
+
+    const uint32_t irq = vmm_irq_save_disable();
+    (void)vmm_get_page_flags_in_directory(page_directory, virt_addr, &flags);
+
+    /* A kernel-only USER mapping does not affect private address spaces. */
+    if ((flags & VMM_PAGE_USER) == 0U) {
+        const uint32_t idx = vmm_dir_index(virt_addr);
+        const uint32_t slot = vmm_table_index(virt_addr);
+        for (uint32_t i = 0U; i < address_space_count; ++i) {
+            uint32_t *table = vmm_get_table_from_directory(
+                vmm_directory_from_cr3(address_spaces[i]), idx);
+            if (table != 0 &&
+                (table[slot] & (VMM_PAGE_PRESENT | VMM_PAGE_USER)) ==
+                (VMM_PAGE_PRESENT | VMM_PAGE_USER)) {
+                vmm_irq_restore(irq);
+                return -4;
+            }
+        }
     }
 
-    if ((virt_addr & (PAGE_SIZE - 1U)) != 0U) {
-        return -2;
+    kernel_result = vmm_unmap_page_in_directory(page_directory, virt_addr);
+    if (kernel_result == 0 && (flags & VMM_PAGE_USER) == 0U) {
+        for (uint32_t i = 0U; i < address_space_count; ++i) {
+            uint32_t *directory = vmm_directory_from_cr3(address_spaces[i]);
+            (void)vmm_unmap_page_in_directory(directory, virt_addr);
+        }
     }
-
-    (void)vmm_get_page_flags_in_directory(
-        page_directory,
-        virt_addr,
-        &flags
-    );
-
-    kernel_result =
-        vmm_unmap_page_in_directory(
-            page_directory,
-            virt_addr
-        );
-
-    if (kernel_result != 0) {
-        return kernel_result;
-    }
-
-    if ((flags & VMM_PAGE_USER) != 0U) {
-        return 0;
-    }
-
-    for (uint32_t i = 0U;
-         i < address_space_count;
-         ++i) {
-        uint32_t *directory =
-            vmm_directory_from_cr3(address_spaces[i]);
-
-        (void)vmm_unmap_page_in_directory(
-            directory,
-            virt_addr
-        );
-    }
-
-    return 0;
+    vmm_irq_restore(irq);
+    return kernel_result;
 }
 
 /* Retorna 1 se o endereço virtual especificado estiver mapeado no CR3 atual */
@@ -1878,6 +1906,110 @@ cleanup:
     KASSERT(address_space_count == 0U);
     KASSERT(pmm_free_frame_count() == initial);
     KASSERT(vmm_read_cr3() == vmm_kernel_cr3());
+    vmm_irq_restore(irq);
+    return status;
+}
+
+/* Force private-page table OOM and verify that the failed claim is canceled. */
+static void vmm_test_user_map_oom(uint32_t cr3, uint32_t data)
+{
+    const uint32_t initial = pmm_free_frame_count();
+    uint32_t held = 0U, frame;
+    while ((frame = pmm_alloc_table_frame()) != 0U) {
+        uint32_t flags = 0U;
+        int result = vmm_get_page_flags_in_directory(page_directory, frame, &flags);
+        KASSERT(result == 0);
+        KASSERT((flags & VMM_PAGE_RW) != 0U);
+        KASSERT(vmm_translate_in_directory(page_directory, frame) == frame);
+        *(uint32_t *)(uintptr_t)frame = held;
+        held = frame;
+    }
+
+    const uint32_t before = pmm_free_frame_count();
+    int result = vmm_map_user_page(cr3, 0x08000000U, data, VMM_PAGE_RW);
+    KASSERT(result == -1);
+    KASSERT(!pmm_is_user_frame(data));
+    KASSERT(vmm_translate_address_space(cr3, 0x08000000U) == 0U);
+    KASSERT(pmm_free_frame_count() == before);
+
+    while (held != 0U) {
+        frame = held;
+        held = *(uint32_t *)(uintptr_t)frame;
+        pmm_free_table_frame(frame);
+    }
+    KASSERT(pmm_free_frame_count() == initial);
+}
+
+/* Exercise the exclusive physical frame contract without executing tasks. */
+int vmm_test_ownership(void)
+{
+    const uint32_t irq = vmm_irq_save_disable();
+    if (!vmm_enabled || address_space_count != 0U ||
+        vmm_read_cr3() != vmm_kernel_cr3() ||
+        vmm_translate_in_directory(page_directory, 0x04000000U) != 0U ||
+        vmm_get_table_from_directory(page_directory,
+            vmm_dir_index(0x08000000U)) != 0) {
+        vmm_irq_restore(irq);
+        return -1;
+    }
+
+    const uint32_t initial = pmm_free_frame_count();
+    uint32_t a = 0U, b = 0U, frame = 0U, spare = 0U;
+    const uintptr_t va = 0x04000000U;
+    int status = -1;
+
+    a = vmm_create_address_space();
+    if (a == 0U) goto cleanup;
+    b = vmm_create_address_space();
+    if (b == 0U) goto cleanup;
+    frame = pmm_alloc_frame_above(VMM_USER_MIN_ADDR);
+    if (frame == 0U) goto cleanup;
+    spare = pmm_alloc_frame_above(VMM_USER_MIN_ADDR);
+    if (spare == 0U) goto cleanup;
+
+    const uint32_t before = pmm_free_frame_count();
+    int result = vmm_map_user_page(a, va, 0U, VMM_PAGE_RW);
+    KASSERT(result == -4);
+    result = vmm_map_user_page(a, va, a, VMM_PAGE_RW);
+    KASSERT(result == -4);
+    KASSERT(pmm_free_frame_count() == before);
+
+    result = vmm_map_user_page(a, va, frame, VMM_PAGE_RW);
+    if (result != 0) goto cleanup;
+    const uint32_t owned = frame;
+    frame = 0U; /* Ownership transferred to the PTE. */
+    KASSERT(pmm_is_user_frame(owned));
+
+    const uint32_t mapped = pmm_free_frame_count();
+    result = vmm_map_user_page(b, va, owned, VMM_PAGE_RW);
+    KASSERT(result == -4);
+    result = vmm_map_user_page(a, va + PAGE_SIZE, owned, VMM_PAGE_RW);
+    KASSERT(result == -4);
+    pmm_free_frame(owned);
+    KASSERT(pmm_is_user_frame(owned));
+    KASSERT(pmm_free_frame_count() == mapped);
+
+    result = vmm_map_page(va, spare, VMM_PAGE_RW);
+    KASSERT(result == -4);
+    result = vmm_map_page(va + PAGE_SIZE, owned, VMM_PAGE_RW);
+    KASSERT(result == -4);
+    result = vmm_unmap_page(va);
+    KASSERT(result == -4);
+    KASSERT(vmm_translate_address_space(a, va) == owned);
+    KASSERT(vmm_translate_address_space(b, va) == 0U);
+    KASSERT(pmm_free_frame_count() == mapped);
+
+    vmm_test_user_map_oom(b, spare);
+    KASSERT(!pmm_is_user_frame(spare));
+    status = 0;
+
+cleanup:
+    if (spare != 0U) pmm_free_frame(spare);
+    if (frame != 0U) pmm_free_frame(frame);
+    if (b != 0U) vmm_destroy_address_space(b);
+    if (a != 0U) vmm_destroy_address_space(a);
+    KASSERT(address_space_count == 0U);
+    KASSERT(pmm_free_frame_count() == initial);
     vmm_irq_restore(irq);
     return status;
 }

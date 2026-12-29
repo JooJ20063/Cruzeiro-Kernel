@@ -10,6 +10,7 @@
 
 #include <kernel/pmm.h>
 #include <kernel/multiboot2.h>
+#include <kernel/irq_guard.h>
 
 #define PMM_MAX_MEMORY       (512U * 1024U * 1024U)
 #define PMM_MAX_FRAMES       (PMM_MAX_MEMORY / PMM_FRAME_SIZE)
@@ -19,17 +20,18 @@
 #define PMM_TABLE_FRAME_LIMIT 0x00C00000U
 
 /*
- * Frame state invariants:
- *
- * FREE:      used=0, reserved=0, table=0
- * ALLOCATED: used=1, reserved=0, table=0
- * RESERVED:  used=1, reserved=1, table=0
- * PAGE_TABLE:used=1, reserved=0, table=1
+ * Frame state invariants (used, reserved, table, user):
+ * FREE:       0,0,0,0
+ * ALLOCATED:  1,0,0,0
+ * RESERVED:   1,1,0,0
+ * PAGE_TABLE: 1,0,1,0
+ * USER_OWNED: 1,0,0,1
  */
 
 static uint8_t frame_bitmap[PMM_BITMAP_SIZE];
 static uint8_t reserved_bitmap[PMM_BITMAP_SIZE];
 static uint8_t table_frame_bitmap[PMM_BITMAP_SIZE];
+static uint8_t user_frame_bitmap[PMM_BITMAP_SIZE];
 
 static uint32_t total_frames;
 static uint32_t free_frames;
@@ -80,6 +82,7 @@ static void pmm_reset(uint32_t memory_top_bytes)
         frame_bitmap[i] = 0xFFU;
         reserved_bitmap[i] = 0xFFU;
         table_frame_bitmap[i] = 0x00U;
+        user_frame_bitmap[i] = 0x00U;
     }
 }
 
@@ -96,6 +99,7 @@ static void pmm_reserve_frame(uint32_t frame)
 
     set_bit(reserved_bitmap, frame);
     clear_bit(table_frame_bitmap, frame);
+    clear_bit(user_frame_bitmap, frame);
 }
 
 /*
@@ -117,6 +121,7 @@ static void pmm_make_frame_available(uint32_t frame)
 
     clear_bit(reserved_bitmap, frame);
     clear_bit(table_frame_bitmap, frame);
+    clear_bit(user_frame_bitmap, frame);
 }
 
 static uint8_t pmm_valid_frame_address(uint32_t addr)
@@ -579,7 +584,7 @@ void pmm_init_from_multiboot(
  * Unified frame allocation
  * ========================================================= */
 
-static uint32_t pmm_alloc_range(
+static uint32_t pmm_alloc_range_locked(
     uint32_t first,
     uint32_t last,
     uint8_t page_table
@@ -610,6 +615,7 @@ static uint32_t pmm_alloc_range(
         }
 
         set_bit(frame_bitmap, frame);
+        clear_bit(user_frame_bitmap, frame);
 
         if (page_table) {
             set_bit(table_frame_bitmap, frame);
@@ -623,6 +629,14 @@ static uint32_t pmm_alloc_range(
     }
 
     return 0U;
+}
+
+static uint32_t pmm_alloc_range(uint32_t first, uint32_t last, uint8_t page_table)
+{
+    uintptr_t irq = irq_guard_enter();
+    uint32_t frame = pmm_alloc_range_locked(first, last, page_table);
+    irq_guard_leave(irq);
+    return frame;
 }
 
 uint32_t pmm_alloc_frame(void)
@@ -672,9 +686,10 @@ uint32_t pmm_alloc_table_frame(void)
  * Frame deallocation
  * ========================================================= */
 
-static void pmm_release_frame(
+static void pmm_release_frame_locked(
     uint32_t frame_addr,
-    uint8_t page_table
+    uint8_t page_table,
+    uint8_t user_owned
 )
 {
     if (!pmm_valid_frame_address(frame_addr)) {
@@ -697,11 +712,13 @@ static void pmm_release_frame(
      * Prevent ordinary frames from being released as
      * page tables and vice versa.
      */
-    if (test_bit(table_frame_bitmap, frame) != page_table) {
+    if (test_bit(table_frame_bitmap, frame) != page_table ||
+        test_bit(user_frame_bitmap, frame) != user_owned) {
         return;
     }
 
     clear_bit(table_frame_bitmap, frame);
+    clear_bit(user_frame_bitmap, frame);
     clear_bit(frame_bitmap, frame);
 
     ++free_frames;
@@ -709,12 +726,66 @@ static void pmm_release_frame(
 
 void pmm_free_frame(uint32_t frame_addr)
 {
-    pmm_release_frame(frame_addr, 0U);
+    uintptr_t irq = irq_guard_enter();
+    pmm_release_frame_locked(frame_addr, 0U, 0U);
+    irq_guard_leave(irq);
 }
 
 void pmm_free_table_frame(uint32_t frame_addr)
 {
-    pmm_release_frame(frame_addr, 1U);
+    uintptr_t irq = irq_guard_enter();
+    pmm_release_frame_locked(frame_addr, 1U, 0U);
+    irq_guard_leave(irq);
+}
+
+/* Transfer an allocated ordinary frame to one private userspace mapping. */
+int pmm_claim_user_frame(uint32_t frame_addr)
+{
+    uintptr_t irq = irq_guard_enter();
+    int result = -1;
+    if (pmm_valid_frame_address(frame_addr)) {
+        uint32_t frame = frame_addr / PMM_FRAME_SIZE;
+        if (test_bit(frame_bitmap, frame) &&
+            !test_bit(reserved_bitmap, frame) &&
+            !test_bit(table_frame_bitmap, frame) &&
+            !test_bit(user_frame_bitmap, frame)) {
+            set_bit(user_frame_bitmap, frame);
+            result = 0;
+        }
+    }
+    irq_guard_leave(irq);
+    return result;
+}
+
+/* Cancel a claim after failed publication without freeing caller-owned data. */
+int pmm_unclaim_user_frame(uint32_t frame_addr)
+{
+    uintptr_t irq = irq_guard_enter();
+    int result = -1;
+    if (pmm_valid_frame_address(frame_addr)) {
+        uint32_t frame = frame_addr / PMM_FRAME_SIZE;
+        if (test_bit(user_frame_bitmap, frame)) {
+            clear_bit(user_frame_bitmap, frame);
+            result = 0;
+        }
+    }
+    irq_guard_leave(irq);
+    return result;
+}
+
+void pmm_free_user_frame(uint32_t frame_addr)
+{
+    uintptr_t irq = irq_guard_enter();
+    pmm_release_frame_locked(frame_addr, 0U, 1U);
+    irq_guard_leave(irq);
+}
+
+uint8_t pmm_is_user_frame(uint32_t frame_addr)
+{
+    if (!pmm_valid_frame_address(frame_addr)) {
+        return 0U;
+    }
+    return test_bit(user_frame_bitmap, frame_addr / PMM_FRAME_SIZE);
 }
 
 uint8_t pmm_is_table_frame(uint32_t frame_addr)

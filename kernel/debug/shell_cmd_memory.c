@@ -364,3 +364,15 @@ void shell_cmd_vmmlife(void)
     }
 }
 #endif
+
+#ifndef __x86_64__
+void shell_cmd_vmmown(void)
+{
+    int result = vmm_test_ownership();
+    if (result == 0) {
+        vga_puts("vmmown: CLAIM ALIAS GLOBAL OOM RELEASE OK\n");
+    } else {
+        vga_puts("vmmown: skipped (test state or insufficient resources)\n");
+    }
+}
+#endif

@@ -54,7 +54,7 @@ uint32_t pmm_alloc_frame_above(uint32_t min_addr);
 /*
  * Release a previously allocated ordinary frame.
  *
- * Invalid, reserved, misaligned, page-table and already
+ * Invalid, reserved, misaligned, page-table, user-owned and already
  * free frames are ignored.
  */
 void pmm_free_frame(uint32_t frame_addr);
@@ -74,6 +74,18 @@ void pmm_free_table_frame(uint32_t frame_addr);
  * page-table frame.
  */
 uint8_t pmm_is_table_frame(uint32_t frame_addr);
+
+/*
+ * Exclusive private user mapping ownership. Claim transfers an ordinary
+ * allocation to VMM ownership; unclaim cancels a failed publication without
+ * freeing data; free_user_frame is valid only after detaching its sole PTE.
+ * All invalid operations are rejected without changing the frame state.
+ * Sharing/COW and per-process accounting are not implemented by this API.
+ */
+int pmm_claim_user_frame(uint32_t frame_addr);
+int pmm_unclaim_user_frame(uint32_t frame_addr);
+void pmm_free_user_frame(uint32_t frame_addr);
+uint8_t pmm_is_user_frame(uint32_t frame_addr);
 
 /*
  * Return the number of currently available frames.

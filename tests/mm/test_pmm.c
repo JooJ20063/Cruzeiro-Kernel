@@ -14,7 +14,21 @@
 #include <string.h>
 
 #include <kernel/pmm.h>
+#include <kernel/irq_guard.h>
 #include <kernel/multiboot2.h>
+
+/* Host model: preserve nesting semantics without executing privileged IRQ ops. */
+static uintptr_t irq_enabled = 1U;
+uintptr_t irq_guard_enter(void)
+{
+    uintptr_t before = irq_enabled;
+    irq_enabled = 0U;
+    return before;
+}
+void irq_guard_leave(uintptr_t before)
+{
+    irq_enabled = before;
+}
 
 #define MiB (1024U * 1024U)
 #define PAGE PMM_FRAME_SIZE
@@ -740,6 +754,58 @@ static void test_repeated_allocation_cycles(void)
 }
 
 
+static void test_user_frame_ownership(void)
+{
+    pmm_init(32U * MiB);
+    const uint32_t initial = pmm_free_frame_count();
+    uint32_t frame = pmm_alloc_frame();
+    uint32_t table = pmm_alloc_table_frame();
+    CHECK(frame != 0U && table != 0U);
+    CHECK(pmm_claim_user_frame(0U) != 0);
+    CHECK(pmm_claim_user_frame(frame + 1U) != 0);
+    CHECK(pmm_claim_user_frame(0x1000U) != 0);
+    CHECK(pmm_claim_user_frame(table) != 0);
+    CHECK(pmm_claim_user_frame(frame) == 0);
+    CHECK(pmm_is_user_frame(frame));
+    CHECK(pmm_claim_user_frame(frame) != 0);
+    pmm_free_frame(frame);
+    pmm_free_table_frame(frame);
+    pmm_free_user_frame(table);
+    CHECK(pmm_free_frame_count() == initial - 2U);
+    CHECK(pmm_is_user_frame(frame));
+    CHECK(pmm_is_table_frame(table));
+    pmm_free_user_frame(frame);
+    CHECK(!pmm_is_user_frame(frame));
+    CHECK(pmm_claim_user_frame(frame) != 0);
+    pmm_free_user_frame(frame);
+    CHECK(pmm_free_frame_count() == initial - 1U);
+    pmm_free_table_frame(table);
+    CHECK(pmm_free_frame_count() == initial);
+    CHECK(irq_enabled == 1U);
+}
+
+static void test_user_claim_rollback(void)
+{
+    pmm_init(32U * MiB);
+    uint32_t initial = pmm_free_frame_count();
+    uintptr_t prior = irq_guard_enter();
+    uint32_t frame = pmm_alloc_frame();
+    CHECK(irq_enabled == 0U);
+    CHECK(pmm_claim_user_frame(frame) == 0);
+    CHECK(irq_enabled == 0U);
+    CHECK(pmm_unclaim_user_frame(frame) == 0);
+    CHECK(!pmm_is_user_frame(frame));
+    CHECK(pmm_unclaim_user_frame(frame) != 0);
+    CHECK(pmm_free_frame_count() == initial - 1U);
+    pmm_free_user_frame(frame); /* Not owned by userspace after rollback. */
+    CHECK(pmm_free_frame_count() == initial - 1U);
+    pmm_free_frame(frame);
+    CHECK(pmm_free_frame_count() == initial);
+    CHECK(irq_enabled == 0U);
+    irq_guard_leave(prior);
+    CHECK(irq_enabled == 1U);
+}
+
 /* =========================================================
  * Test runner
  * ========================================================= */
@@ -783,6 +849,8 @@ int main(void)
     RUN_TEST(test_invalid_end_tag);
 
     RUN_TEST(test_repeated_allocation_cycles);
+    RUN_TEST(test_user_frame_ownership);
+    RUN_TEST(test_user_claim_rollback);
 
     printf("\n");
     printf("========================================\n");

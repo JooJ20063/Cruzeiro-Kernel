@@ -22,7 +22,8 @@ PMM_SRC := $(ROOT)/kernel/mm/pmm.c
 PMM_TEST := test_pmm.c
 
 HEADERS := $(ROOT)/include/kernel/pmm.h \
-           $(ROOT)/include/kernel/multiboot2.h
+           $(ROOT)/include/kernel/multiboot2.h \
+           $(ROOT)/include/kernel/irq_guard.h
 
 TARGET := $(BUILD)/test_pmm
 SAN_TARGET := $(BUILD)/test_pmm_sanitize
