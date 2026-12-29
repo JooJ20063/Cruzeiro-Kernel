@@ -42,7 +42,8 @@ void vmm_switch_address_space(uint32_t cr3);     // Carrega um novo CR3 na CPU (
 
 /* Criação, destruição e telemetria de espaços de endereçamento virtuais */
 uint32_t vmm_create_address_space(void);         // Clona o Page Directory básico do Kernel para um novo processo
-void vmm_destroy_address_space(uint32_t cr3);    // Libera todas as tabelas de páginas e o Page Directory associado
+/* Destroy a registered private CR3; kernel, zero and unregistered CR3s are ignored. */
+void vmm_destroy_address_space(uint32_t cr3);
 uint32_t vmm_address_space_count(void);          // Retorna o número de espaços de endereçamento ativos no sistema
 
 /* Operações na janela de mapeamento físico temporário */
@@ -108,3 +109,6 @@ int vmm_get_page_flags(uintptr_t virt_addr, uint32_t *flags_out);
 
 /* Diagnostico Ring 0: transacao global e rollback por OOM. */
 int vmm_test_transaction(void);
+
+/* Diagnostico Ring 0: ciclo de vida, OOM e limites de CR3. */
+int vmm_test_lifecycle(void);

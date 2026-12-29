@@ -728,122 +728,143 @@ void vmm_switch_address_space(uint32_t cr3) {
     );
 }
 
-/**
- * Cria um novo espaço de endereçamento virtual para um processo de usuário.
- * Duplica as tabelas do espaço de endereçamento do Kernel garantindo que o Ring 0
- * seja compartilhado e acessível por todas as tarefas.
+/*
+ * Private teardown: target is a directory frame owned by this VMM.
+ * Used for both unpublished construction rollback and registered teardown.
+ * Caller holds the IRQ guard and has detached the target from the registry/CPU.
  */
-uint32_t vmm_create_address_space(void) {
-    uint32_t directory_frame;
-    uint32_t *directory;
+static void vmm_release_directory(uint32_t target, uint8_t release_user)
+{
+    KASSERT(target != 0U && target != vmm_kernel_cr3());
+    KASSERT(pmm_is_table_frame(target));
+    KASSERT(!vmm_address_space_registered(target));
+    KASSERT(!vmm_enabled || target != vmm_read_cr3());
 
-    if (!vmm_enabled) {
-        return 0U;
-    }
-
-    directory_frame = pmm_alloc_table_frame();
-    if (directory_frame == 0U) {
-        return 0U;
-    }
-
-    directory =
-        (uint32_t *)(uintptr_t)directory_frame;
-    mem_zero_u32(directory, PAGE_ENTRIES);
-
-    for (uint32_t dir_idx = 0U;
-         dir_idx < PAGE_ENTRIES;
-         ++dir_idx) {
-        uint32_t src_pde = page_directory[dir_idx];
-        uint32_t table_frame;
-        uint32_t *src_table;
-        uint32_t *dst_table;
-
-        if ((src_pde & VMM_PAGE_PRESENT) == 0U) {
-            continue;
-        }
-
-        table_frame = pmm_alloc_table_frame();
-        if (table_frame == 0U) {
-            vmm_destroy_address_space(directory_frame);
-            return 0U;
-        }
-
-        src_table =
-            (uint32_t *)(uintptr_t)
-            (src_pde & PAGE_FRAME_MASK);
-        dst_table =
-            (uint32_t *)(uintptr_t)table_frame;
-
-        /* Copia mapeamentos garantindo a remoção do bit de usuário em áreas restritas */
-        for (uint32_t i = 0U; i < PAGE_ENTRIES; ++i) {
-            dst_table[i] =
-                src_table[i] & ~VMM_PAGE_USER;
-        }
-
-        directory[dir_idx] =
-            (table_frame & PAGE_FRAME_MASK) |
-            ((src_pde & PAGE_FLAGS_MASK) &
-             ~VMM_PAGE_USER);
-    }
-
-    if (vmm_register_address_space(directory_frame) != 0) {
-        vmm_destroy_address_space(directory_frame);
-        return 0U;
-    }
-
-    return directory_frame;
-}
-
-/* Destrói um espaço de endereçamento, liberando as páginas exclusivas de usuário e suas Page Tables */
-void vmm_destroy_address_space(uint32_t cr3) {
-    uint32_t target = cr3 & PAGE_FRAME_MASK;
-    uint32_t *directory;
-
-    if (target == 0U || target == vmm_kernel_cr3()) {
-        return;
-    }
-
-    if (vmm_enabled && target == vmm_read_cr3()) {
-        vmm_switch_address_space(vmm_kernel_cr3());
-    }
-
-    directory = vmm_directory_from_cr3(target);
-    if (directory == 0) {
-        return;
-    }
-
-    vmm_unregister_address_space(target);
-
-    for (uint32_t dir_idx = 0U;
-         dir_idx < PAGE_ENTRIES;
-         ++dir_idx) {
+    uint32_t *directory = vmm_directory_from_cr3(target);
+    for (uint32_t dir_idx = 0U; dir_idx < PAGE_ENTRIES; ++dir_idx) {
         uint32_t pde = directory[dir_idx];
-        uint32_t *table;
-
         if ((pde & VMM_PAGE_PRESENT) == 0U) {
             continue;
         }
 
-        table =
-            (uint32_t *)(uintptr_t)
-            (pde & PAGE_FRAME_MASK);
+        uint32_t table_frame = pde & PAGE_FRAME_MASK;
+        KASSERT(table_frame != target);
+        KASSERT(pmm_is_table_frame(table_frame));
+        uint32_t *table = (uint32_t *)(uintptr_t)table_frame;
 
-        /* Devolve os frames exclusivos de espaço de usuário ao PMM */
+        /* Detach the PDE before returning any backing resources. */
+        directory[dir_idx] = 0U;
         for (uint32_t i = 0U; i < PAGE_ENTRIES; ++i) {
             uint32_t pte = table[i];
-
+            table[i] = 0U;
             if ((pte & (VMM_PAGE_PRESENT | VMM_PAGE_USER)) ==
                 (VMM_PAGE_PRESENT | VMM_PAGE_USER)) {
+                /* A partially constructed clone owns no user data. */
+                KASSERT(release_user != 0U);
+                KASSERT(!pmm_is_table_frame(pte & PAGE_FRAME_MASK));
                 pmm_free_frame(pte & PAGE_FRAME_MASK);
-                table[i] = 0U;
             }
         }
-
-        pmm_free_table_frame(pde & PAGE_FRAME_MASK);
-        directory[dir_idx] = 0U;
+        pmm_free_table_frame(table_frame);
+        KASSERT(!pmm_is_table_frame(table_frame));
     }
 
     pmm_free_table_frame(target);
+    KASSERT(!pmm_is_table_frame(target));
+}
+
+/*
+ * Serialize cloning and registration against global maps and scheduler
+ * teardown. Publish only after every private table has been prepared.
+ */
+uint32_t vmm_create_address_space(void)
+{
+    const uint32_t irq = vmm_irq_save_disable();
+    if (!vmm_enabled || address_space_count >= VMM_MAX_ADDRESS_SPACES) {
+        vmm_irq_restore(irq);
+        return 0U;
+    }
+
+    const uint32_t before = pmm_free_frame_count();
+    const uint32_t spaces_before = address_space_count;
+    uint32_t directory_frame = pmm_alloc_table_frame();
+    if (directory_frame == 0U) {
+        vmm_irq_restore(irq);
+        return 0U;
+    }
+
+    KASSERT(pmm_is_table_frame(directory_frame));
+    uint32_t *directory = vmm_directory_from_cr3(directory_frame);
+    mem_zero_u32(directory, PAGE_ENTRIES);
+    uint32_t acquired = 1U;
+
+    for (uint32_t dir_idx = 0U; dir_idx < PAGE_ENTRIES; ++dir_idx) {
+        uint32_t src_pde = page_directory[dir_idx];
+        if ((src_pde & VMM_PAGE_PRESENT) == 0U) {
+            continue;
+        }
+
+        uint32_t table_frame = pmm_alloc_table_frame();
+        if (table_frame == 0U) {
+            goto rollback;
+        }
+
+        KASSERT(pmm_is_table_frame(table_frame));
+        uint32_t *src_table =
+            (uint32_t *)(uintptr_t)(src_pde & PAGE_FRAME_MASK);
+        uint32_t *dst_table = (uint32_t *)(uintptr_t)table_frame;
+
+        /* The cloned kernel mappings are borrowed, never user-owned. */
+        for (uint32_t i = 0U; i < PAGE_ENTRIES; ++i) {
+            dst_table[i] = src_table[i] & ~VMM_PAGE_USER;
+        }
+        directory[dir_idx] =
+            (table_frame & PAGE_FRAME_MASK) |
+            ((src_pde & PAGE_FLAGS_MASK) & ~VMM_PAGE_USER);
+        ++acquired;
+    }
+
+    KASSERT(!vmm_address_space_registered(directory_frame));
+    if (vmm_register_address_space(directory_frame) != 0) {
+        goto rollback;
+    }
+
+    KASSERT(address_space_count == spaces_before + 1U);
+    KASSERT(before >= acquired);
+    KASSERT(pmm_free_frame_count() == before - acquired);
+    vmm_irq_restore(irq);
+    return directory_frame;
+
+rollback:
+    vmm_release_directory(directory_frame, 0U);
+    KASSERT(address_space_count == spaces_before);
+    KASSERT(pmm_free_frame_count() == before);
+    vmm_irq_restore(irq);
+    return 0U;
+}
+
+/* Only a registered address space is a valid public destruction target. */
+void vmm_destroy_address_space(uint32_t cr3)
+{
+    const uint32_t target = cr3 & PAGE_FRAME_MASK;
+    const uint32_t irq = vmm_irq_save_disable();
+
+    if (target == 0U || target == vmm_kernel_cr3() ||
+        !vmm_address_space_registered(target)) {
+        vmm_irq_restore(irq);
+        return;
+    }
+
+    KASSERT(pmm_is_table_frame(target));
+    const uint32_t spaces_before = address_space_count;
+    if (vmm_enabled && target == vmm_read_cr3()) {
+        vmm_switch_address_space(vmm_kernel_cr3());
+    }
+
+    vmm_unregister_address_space(target);
+    KASSERT(address_space_count == spaces_before - 1U);
+    vmm_release_directory(target, 1U);
+    vmm_irq_restore(irq);
 }
 
 /* Retorna o número atual de espaços de endereçamento registrados */
@@ -1708,6 +1729,155 @@ cleanup:
 
     KASSERT(address_space_count == 0U);
     KASSERT(pmm_free_frame_count() == initial);
+    vmm_irq_restore(irq);
+    return status;
+}
+
+/*
+ * Exercise constructor rollback using real exhaustion of the table-frame pool.
+ * Borrow only table frames whose identity mappings are writable. No heap use.
+ */
+static int vmm_test_create_oom(void)
+{
+    const uint32_t initial = pmm_free_frame_count();
+    uint32_t held = 0U;
+    uint32_t count = 0U;
+    uint32_t frame;
+    int status = -1;
+
+    while ((frame = pmm_alloc_table_frame()) != 0U) {
+        uint32_t flags = 0U;
+        int result = vmm_get_page_flags_in_directory(page_directory, frame, &flags);
+        KASSERT(result == 0);
+        KASSERT((flags & VMM_PAGE_RW) != 0U);
+        KASSERT(vmm_translate_in_directory(page_directory, frame) == frame);
+        *(uint32_t *)(uintptr_t)frame = held;
+        held = frame;
+        ++count;
+    }
+
+    const uint32_t exhausted = pmm_free_frame_count();
+    uint32_t failed = vmm_create_address_space();
+    KASSERT(failed == 0U);
+    KASSERT(address_space_count == 0U);
+    KASSERT(pmm_free_frame_count() == exhausted);
+
+    /* Directory + one table fit; the next table must fail. */
+    if (count >= 2U) {
+        for (uint32_t i = 0U; i < 2U; ++i) {
+            frame = held;
+            held = *(uint32_t *)(uintptr_t)frame;
+            pmm_free_table_frame(frame);
+        }
+        const uint32_t before = pmm_free_frame_count();
+        failed = vmm_create_address_space();
+        KASSERT(failed == 0U);
+        KASSERT(address_space_count == 0U);
+        KASSERT(pmm_free_frame_count() == before);
+        status = 0;
+    }
+
+    while (held != 0U) {
+        frame = held;
+        held = *(uint32_t *)(uintptr_t)frame;
+        KASSERT(pmm_is_table_frame(frame));
+        pmm_free_table_frame(frame);
+    }
+    KASSERT(pmm_free_frame_count() == initial);
+    return status;
+}
+
+/*
+ * Ring-0 diagnostic, only on the idle kernel directory. Verify registration,
+ * private user data, active-directory teardown, rejected invalid destruction,
+ * real OOM rollback, registry saturation and recovery.
+ */
+int vmm_test_lifecycle(void)
+{
+    const uint32_t irq = vmm_irq_save_disable();
+    if (!vmm_enabled || address_space_count != 0U ||
+        vmm_read_cr3() != vmm_kernel_cr3()) {
+        vmm_irq_restore(irq);
+        return -1;
+    }
+
+    const uint32_t initial = pmm_free_frame_count();
+    uint32_t dirs[VMM_MAX_ADDRESS_SPACES] = {0U};
+    uint32_t unregistered = 0U, data = 0U, count = 0U;
+    int status = -1;
+
+    /* An allocated table frame is not necessarily a registered CR3. */
+    unregistered = pmm_alloc_table_frame();
+    if (unregistered == 0U) goto cleanup;
+    mem_zero_u32((uint32_t *)(uintptr_t)unregistered, PAGE_ENTRIES);
+    const uint32_t before_invalid = pmm_free_frame_count();
+    vmm_destroy_address_space(0U);
+    vmm_destroy_address_space(vmm_kernel_cr3());
+    vmm_destroy_address_space(unregistered);
+    KASSERT(pmm_free_frame_count() == before_invalid);
+    KASSERT(pmm_is_table_frame(unregistered));
+    KASSERT(address_space_count == 0U);
+    pmm_free_table_frame(unregistered);
+    unregistered = 0U;
+
+    dirs[0] = vmm_create_address_space();
+    if (dirs[0] == 0U) goto cleanup;
+    count = 1U;
+    data = pmm_alloc_frame_above(VMM_USER_MIN_ADDR);
+    if (data == 0U) goto cleanup;
+    int result = vmm_map_user_page(dirs[0], 0x04000000U, data, VMM_PAGE_RW);
+    if (result != 0) goto cleanup;
+    KASSERT(vmm_translate_address_space(dirs[0], 0x04000000U) == data);
+    data = 0U; /* Now owned by the registered private mapping. */
+    uint32_t retired = dirs[0];
+    vmm_switch_address_space(retired);
+    KASSERT(vmm_read_cr3() == retired);
+    vmm_destroy_address_space(retired);
+    dirs[0] = 0U;
+    count = 0U;
+    KASSERT(vmm_read_cr3() == vmm_kernel_cr3());
+    KASSERT(address_space_count == 0U);
+    KASSERT(pmm_free_frame_count() == initial);
+
+    /* A second destroy must not read or free a retired directory. */
+    vmm_destroy_address_space(retired);
+    KASSERT(pmm_free_frame_count() == initial);
+
+    if (vmm_test_create_oom() != 0) goto cleanup;
+
+    /* Fill the address-space registry; a rejected create must not allocate. */
+    while (count < VMM_MAX_ADDRESS_SPACES) {
+        dirs[count] = vmm_create_address_space();
+        if (dirs[count] == 0U) goto cleanup;
+        ++count;
+    }
+    KASSERT(address_space_count == VMM_MAX_ADDRESS_SPACES);
+    const uint32_t full = pmm_free_frame_count();
+    uint32_t rejected = vmm_create_address_space();
+    KASSERT(rejected == 0U);
+    KASSERT(pmm_free_frame_count() == full);
+
+    /* Remove a middle slot, then verify the capacity can be reused. */
+    const uint32_t middle = VMM_MAX_ADDRESS_SPACES / 2U;
+    vmm_destroy_address_space(dirs[middle]);
+    dirs[middle] = 0U;
+    KASSERT(address_space_count == VMM_MAX_ADDRESS_SPACES - 1U);
+    dirs[middle] = vmm_create_address_space();
+    KASSERT(dirs[middle] != 0U);
+    KASSERT(address_space_count == VMM_MAX_ADDRESS_SPACES);
+    KASSERT(pmm_free_frame_count() == full);
+    status = 0;
+
+cleanup:
+    if (data != 0U) pmm_free_frame(data);
+    if (unregistered != 0U) pmm_free_table_frame(unregistered);
+    while (count != 0U) {
+        --count;
+        if (dirs[count] != 0U) vmm_destroy_address_space(dirs[count]);
+    }
+    KASSERT(address_space_count == 0U);
+    KASSERT(pmm_free_frame_count() == initial);
+    KASSERT(vmm_read_cr3() == vmm_kernel_cr3());
     vmm_irq_restore(irq);
     return status;
 }

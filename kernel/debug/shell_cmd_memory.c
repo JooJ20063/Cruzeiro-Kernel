@@ -352,3 +352,15 @@ void shell_cmd_vmmtrans(void)
         vga_puts("vmmtrans: skipped (test state or insufficient resources)\n");
     }
 }
+
+#ifndef __x86_64__
+void shell_cmd_vmmlife(void)
+{
+    int result = vmm_test_lifecycle();
+    if (result == 0) {
+        vga_puts("vmmlife: CREATE DESTROY INVALID OOM CAPACITY REUSE OK\n");
+    } else {
+        vga_puts("vmmlife: skipped (test state or insufficient resources)\n");
+    }
+}
+#endif
