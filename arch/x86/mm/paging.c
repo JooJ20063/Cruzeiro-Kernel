@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include <arch/x86/paging.h>
+#include <arch/x86/tss.h>
 #include <kernel/assert.h>
 
 #define CR0_PG 0x80000000U
@@ -25,6 +26,7 @@ void x86_paging_load_root(uint32_t root)
 void x86_paging_enable(uint32_t root)
 {
     uint32_t cr0;
+    tss_set_double_fault_root(root);
     x86_paging_load_root(root);
     asm volatile ("mov %%cr0, %0" : "=r"(cr0));
     cr0 |= CR0_PG | CR0_WP;

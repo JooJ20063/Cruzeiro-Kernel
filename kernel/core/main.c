@@ -1,3 +1,4 @@
+#include <kernel/assert.h>
 #include <arch/x86/idt.h>
 #include <arch/x86/pic.h>
 #include <arch/x86/irq.h>
@@ -335,6 +336,7 @@ void kernel_main(uint32_t mb_info_addr) {
    vmm_init();
    sched_set_bootstrap_address_space(vmm_kernel_space());
    x86_protect_boot_sections();
+   KASSERT(tss_double_fault_check() == 0);
    kmalloc_init();
 
    /* Carregamento do RAMFS a partir do módulo da initrd na memória física */

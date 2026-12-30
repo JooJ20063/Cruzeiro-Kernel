@@ -29,6 +29,10 @@ gdt_start:
 .global gdt_tss
 gdt_tss:
     .quad 0x0000000000000000
+# 0x30 - independent available TSS for the double-fault task gate
+.global gdt_double_fault_tss
+gdt_double_fault_tss:
+    .quad 0x0000000000000000
 gdt_end:
 .global gdt_descriptor
 gdt_descriptor:

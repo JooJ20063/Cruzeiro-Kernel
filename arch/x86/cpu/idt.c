@@ -8,6 +8,7 @@
  */
 
 #include <arch/x86/idt.h>
+#include <arch/x86/tss.h>
 #include <stdint.h>
 
 extern void isr_default(void);
@@ -57,7 +58,6 @@ extern void isr4();
 extern void isr5();
 extern void isr6();
 extern void isr7();
-extern void isr8();
 extern void isr9();
 extern void isr10();
 extern void isr11();
@@ -98,7 +98,9 @@ void idt_install_isrs(void) {
     idt_set_gate(5, (uint32_t)isr5, 0x8E);
     idt_set_gate(6, (uint32_t)isr6, 0x8E);
     idt_set_gate(7, (uint32_t)isr7, 0x8E);
-    idt_set_gate(8, (uint32_t)isr8, 0x8E);
+    /* Hardware task switch: no push onto the damaged Ring 0 stack. */
+    idt_set_gate(8, 0U, 0x85);
+    idt[8].selector = X86_DOUBLE_FAULT_TSS_SELECTOR;
     idt_set_gate(9, (uint32_t)isr9, 0x8E);
     idt_set_gate(10, (uint32_t)isr10, 0x8E);
     idt_set_gate(11, (uint32_t)isr11, 0x8E);
@@ -170,4 +172,12 @@ void idt_install_irqs(void) {
 
     // Handler para yield de tarefas (software interrupt)
     idt_set_gate(129, (uint32_t)irq_yield, 0x8E);
+}
+
+
+int idt_double_fault_gate_ok(void)
+{
+    return idt[8].selector == X86_DOUBLE_FAULT_TSS_SELECTOR &&
+           idt[8].type_attr == 0x85U && idt[8].offset_low == 0U &&
+           idt[8].offset_high == 0U && idt[8].zero == 0U;
 }

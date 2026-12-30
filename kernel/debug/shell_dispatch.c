@@ -86,7 +86,7 @@ void shell_run_command(const char *cmd) {
     }
 
     if (shell_str_eq(cmd, "help")) {
-        vga_puts("cmds: help clear ticks task ps pmm vmm tmptest vmmtrans vmmlife vmmown vmmclone vmmtlb vmmprot kstacktest mounttest devtest ttytest stdiotest ttyblocktest ttyfgtest ttycantest ttyfocus wp nullguard pfault kmalloc kfree krealloc kslots kheap kheapcheck ls mkdir cat touch echo elftest elfloadtest elfoom elfguard elfrun panic shutdown arch virt mapped unmap schedtest tss syscalltest ring3test ring3fault ring3prot ring3ud ring3gp ring3as lastexit waittest\n");
+        vga_puts("cmds: help clear ticks task ps pmm vmm tmptest vmmtrans vmmlife vmmown vmmclone vmmtlb vmmprot kstacktest dftest mmaccount mounttest devtest ttytest stdiotest ttyblocktest ttyfgtest ttycantest ttyfocus wp nullguard pfault kmalloc kfree krealloc kslots kheap kheapcheck ls mkdir cat touch echo elftest elfloadtest elfoom elfguard elfrun panic shutdown arch virt mapped unmap schedtest tss syscalltest ring3test ring3fault ring3prot ring3ud ring3gp ring3as lastexit waittest\n");
         vga_puts("write: echo <texto> > <arquivo> | cat > <arquivo> <texto>\n");
         vga_puts("panic modes: panic int3 | panic ud2 | panic div0(disabled) | panic null | panic int <n>\n");
         vga_puts("vmm dbg: virt <hex> | mapped <hex> | unmap <hex>\n");
@@ -132,12 +132,19 @@ void shell_run_command(const char *cmd) {
         shell_cmd_ttyfocus(0);
     } else if (shell_str_starts(cmd, "ttyfocus ")) {
         shell_cmd_ttyfocus(shell_skip_spaces(cmd + 9));
+#ifndef __x86_64__
+    } else if (shell_str_eq(cmd, "dftest")) {
+        vga_puts(tss_double_fault_check() == 0
+            ? "dftest: GATE TSS ROOT STACK OK\n" : "dftest: FAIL\n");
+#endif
     } else if (shell_str_eq(cmd, "wp")) {
         vga_puts("CR0.WP=");
         vga_puts(vmm_wp_is_enabled() ? "ON" : "OFF");
         vga_puts("\n");
     } else if (shell_str_eq(cmd, "nullguard")) {
         vga_puts("null-page guard ativo (0x0 sem mapeamento). Teste com: panic null\n");
+    } else if (shell_str_eq(cmd, "mmaccount") || shell_str_starts(cmd, "mmaccount ")) {
+        shell_cmd_mmaccount(cmd[9] ? shell_skip_spaces(cmd + 10) : 0);
     } else if (shell_str_eq(cmd, "kheap")) {
         vga_puts("kheap used=");
         vga_putdec(kmalloc_bytes_used());

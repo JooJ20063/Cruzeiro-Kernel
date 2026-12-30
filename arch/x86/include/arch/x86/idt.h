@@ -38,3 +38,4 @@ void idt_install_isrs(void);
 
 /* Instala os handlers das interrupções de hardware do PIC remapeado (32..47 e yield) */
 void idt_install_irqs(void);
+int idt_double_fault_gate_ok(void);

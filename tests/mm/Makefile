@@ -39,6 +39,9 @@ HEAP_HEADERS := $(ROOT)/arch/x86/include/arch/mm_layout.h \
                 $(ROOT)/include/kernel/panic.h
 HEAP_TARGET := $(BUILD)/test_heap
 HEAP_SAN_TARGET := $(BUILD)/test_heap_sanitize
+ACCOUNT_TARGET := $(BUILD)/test_account
+ACCOUNT_SAN_TARGET := $(BUILD)/test_account_sanitize
+ACCOUNT_HEADERS := $(ROOT)/include/kernel/mm_account.h
 
 SAN_FLAGS := -fsanitize=address,undefined \
              -fno-omit-frame-pointer \
@@ -68,14 +71,22 @@ $(HEAP_SAN_TARGET): $(HEAP_SRC) $(HEAP_TEST) $(HEAP_HEADERS) | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SAN_FLAGS) $(HEAP_SRC) $(HEAP_TEST) \
 		$(LDFLAGS) $(SAN_FLAGS) -o $@
 
-test: $(TARGET) $(HEAP_TARGET)
+$(ACCOUNT_TARGET): test_account.c $(ACCOUNT_HEADERS) | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) test_account.c $(LDFLAGS) -o $@
+
+$(ACCOUNT_SAN_TARGET): test_account.c $(ACCOUNT_HEADERS) | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(SAN_FLAGS) test_account.c $(LDFLAGS) $(SAN_FLAGS) -o $@
+
+test: $(TARGET) $(HEAP_TARGET) $(ACCOUNT_TARGET)
 	$(TARGET)
 	$(HEAP_TARGET)
+	$(ACCOUNT_TARGET)
 
-sanitize: $(SAN_TARGET) $(HEAP_SAN_TARGET)
+sanitize: $(SAN_TARGET) $(HEAP_SAN_TARGET) $(ACCOUNT_SAN_TARGET)
 	$(SAN_TARGET)
 	$(HEAP_SAN_TARGET)
+	$(ACCOUNT_SAN_TARGET)
 
 clean:
-	rm -f $(TARGET) $(SAN_TARGET) $(HEAP_TARGET) $(HEAP_SAN_TARGET)
+	rm -f $(TARGET) $(SAN_TARGET) $(HEAP_TARGET) $(HEAP_SAN_TARGET) $(ACCOUNT_TARGET) $(ACCOUNT_SAN_TARGET)
 

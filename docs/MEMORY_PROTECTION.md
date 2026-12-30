@@ -162,3 +162,51 @@ A robust implementation of timer IRQ handling is established, focusing on preven
 
 ### Hardening Measures in IRQ0 Handler
 The IRQ0 handler, responsible for timer interrupts, has been fortified with additional checks and balances to handle edge cases effectively. This includes verifying the integrity of timer states before processing interrupts, thereby reducing the risk of faults that can lead to system instability.
+## M5.1: fatal double-fault path and accounting
+
+On IA-32 the #DF vector uses a DPL0 task gate (selector 0x30),
+not an interrupt gate. A second available 32-bit TSS has its own
+8 KiB static, page-aligned supervisor stack and the permanent kernel
+page-directory root. Its root is initialized before CR0.PG; the
+normal TSS at 0x28 continues to serve Ring 3 transitions and software
+scheduling. Startup asserts the gate, descriptor, root and emergency
+stack mappings. The CPU saves the interrupted context into the normal
+TSS; the fatal handler runs on the emergency stack, reports the prior
+EIP/ESP and CR2, and halts. It does not allocate, return, or attempt
+to recover a corrupt kernel. A failure of the emergency path itself
+can still cause a triple fault.
+
+### Frame accounting
+
+`mmaccount begin` and `mmaccount end` capture quiescent snapshots
+under IRQ masking: no private spaces, only idle, no live shell heap
+slots, structurally valid heap. Compare:
+
+    PMM_free_before + heap_mapped_before / PAGE_SIZE
+    == PMM_free_after + heap_mapped_after / PAGE_SIZE
+
+Also require identical heap used bytes. Heap growth may stay mapped
+after free by design; this is not, on its own, a leak. The monitor
+reports mismatches rather than panicking, and keeps the baseline for
+repeat cycles. This is a conservation check for controlled workloads,
+not proof against every leak or compensating ownership error.
+
+### QEMU acceptance
+
+1. Clean boot, `dftest` => `GATE TSS ROOT STACK OK`.
+2. `mmaccount begin`; run `kstacktest`, `vmmprot`, `elfguard`,
+   `elfoom`; `mmaccount end` => `FRAMES HEAP USED OK`.
+3. Run `ring3as`, `ring3test`, `elfrun /bin/execprobe`,
+   `elfrun /bin/stackprobe`; collect all five zombies with
+   `waittest`. Check `ps`, `vmm`, `mmaccount end`, `kheapcheck`.
+   Repeat the workload without resetting the accounting baseline.
+   Any unexpected frame or used-byte delta requires investigation.
+4. Separate boots for destructive tests: `pfault overflow` and
+   `pfault bootoverflow` move ESP to a stack bottom and perform a
+   push into the absent guard. Delivery of the page fault itself
+   faults on the exhausted stack, requiring the #DF task gate.
+   Expect `*** DOUBLE FAULT ***`, `EMERGENCY STACK: OK`,
+   error 0, old ESP at the corresponding stack bottom and CR2 in
+   its guard, then the fatal halt (no return to shell). Reboot between
+   tests. Existing `pfault stack` and `pfault bootstack` still
+   trigger ordinary #PF from a healthy stack.
