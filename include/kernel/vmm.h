@@ -10,25 +10,18 @@
 #pragma once
 
 #include <stdint.h>
+#include <arch/mm_layout.h>
 
-/* Flags de controle das entradas de tabelas de páginas x86 (PDE / PTE) */
-#define VMM_PAGE_PRESENT 0x001U  // Bit 0: Página presente na memória RAM física
-#define VMM_PAGE_RW      0x002U  // Bit 1: Permissão de Leitura/Escrita (1 = R/W, 0 = Read-Only)
-#define VMM_PAGE_USER    0x004U  // Bit 2: Nível de privilégio (1 = User Mode / Ring 3, 0 = Supervisor / Ring 0)
+/* Common mapping permissions; the selected backend translates to hardware. */
+#define VMM_PAGE_PRESENT  0x001U
+#define VMM_PAGE_RW       0x002U
+#define VMM_PAGE_USER     0x004U
 
-/* Tamanho padrão de uma página virtual no x86 (4KB / 4096 bytes) */
-#define VMM_PAGE_SIZE     0x1000U
-/* Maximum aligned virtual span for one batch in the current backend. */
-#define VMM_MAP_BATCH_SPAN 0x00400000U
-
-/*
- * Limites da janela de endereçamento virtual para espaço de usuário em x86 (CZK_x86):
- * - 0x00000000 - 0x00FFFFFF: Reservado para bootstrap, mapeamentos do Kernel e Heap do Kernel.
- * - 0x01000000 - 0xFF800000: Espaço virtual disponível para carregamento de binários e pilhas de User Mode.
- * - PDEs 1022 e 1023: Reservados para a janela temporária de mapeamento físico e paginação recursiva.
- */
-#define VMM_USER_MIN_ADDR 0x01000000U
-#define VMM_USER_MAX_ADDR 0xFF800000U
+/* The selected architecture supplies geometry and virtual boundaries. */
+#define VMM_PAGE_SIZE      ARCH_MM_PAGE_SIZE
+#define VMM_MAP_BATCH_SPAN ARCH_MM_MAP_BATCH_SPAN
+#define VMM_USER_MIN_ADDR  ARCH_MM_USER_MIN_ADDR
+#define VMM_USER_MAX_ADDR  ARCH_MM_USER_MAX_ADDR
 
 /* Inicialização e verificação de estado do VMM */
 void vmm_init(void);

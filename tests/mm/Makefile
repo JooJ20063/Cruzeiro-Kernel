@@ -21,7 +21,8 @@ LDFLAGS := -no-pie
 PMM_SRC := $(ROOT)/kernel/mm/pmm.c
 PMM_TEST := test_pmm.c
 
-HEADERS := $(ROOT)/include/kernel/pmm.h \
+HEADERS := $(ROOT)/arch/x86/include/arch/mm_layout.h \
+           $(ROOT)/include/kernel/pmm.h \
            $(ROOT)/include/kernel/multiboot2.h \
            $(ROOT)/include/kernel/irq_guard.h
 
@@ -29,7 +30,8 @@ TARGET := $(BUILD)/test_pmm
 SAN_TARGET := $(BUILD)/test_pmm_sanitize
 HEAP_SRC := $(ROOT)/kernel/mm/kmalloc.c
 HEAP_TEST := test_heap.c
-HEAP_HEADERS := $(ROOT)/include/kernel/kmalloc.h \
+HEAP_HEADERS := $(ROOT)/arch/x86/include/arch/mm_layout.h \
+                $(ROOT)/include/kernel/kmalloc.h \
                 $(ROOT)/include/kernel/vmm.h \
                 $(ROOT)/include/kernel/pmm.h \
                 $(ROOT)/include/kernel/irq_guard.h \

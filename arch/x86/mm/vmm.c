@@ -6,7 +6,7 @@
 #include <arch/x86/paging.h>
 #include <arch/x86/tlb.h>
 
-/* The VMM policy still uses the x86 page-table geometry at this stage. */
+/* x86 VMM backend: policy and hardware-table geometry are kept here. */
 #define PAGE_SIZE       X86_PAGING_PAGE_SIZE
 #define PAGE_ENTRIES    X86_PAGING_ENTRIES
 #define PAGE_FRAME_MASK X86_PAGING_FRAME_MASK
@@ -18,7 +18,7 @@ _Static_assert(VMM_PAGE_PRESENT == X86_PAGING_PRESENT &&
                "VMM flags must match the current x86 backend");
 
 /* Tamanho da identidade mapeada na inicialização e máximo de espaços de usuário ativos */
-#define VMM_BOOTSTRAP_MB       16U
+#define VMM_BOOTSTRAP_MB       (ARCH_MM_BOOTSTRAP_IDENTITY_END / (1024U * 1024U))
 #define VMM_MAX_ADDRESS_SPACES 32U
 #define VMM_MAX_MAP_TARGETS	(VMM_MAX_ADDRESS_SPACES + 1U)
 
@@ -26,8 +26,8 @@ _Static_assert(VMM_PAGE_PRESENT == X86_PAGING_PRESENT &&
  * Reserva a PDE 1022 (0xFF800000 - 0xFFBFFFFF) para mapeamentos físicos temporários.
  * A PDE 1023 permanece livre para esquemas futuros de paginação recursiva.
  */
-#define VMM_TEMP_SRC_ADDR       0xFF800000U
-#define VMM_TEMP_DST_ADDR       0xFF801000U
+#define VMM_TEMP_SRC_ADDR       ARCH_MM_USER_MAX_ADDR
+#define VMM_TEMP_DST_ADDR       (VMM_TEMP_SRC_ADDR + PAGE_SIZE)
 #define VMM_TEMP_DIR_INDEX      1022U
 
 /* Page Directory estático do Kernel (alinhado em limite de página de 4KB) */
@@ -46,8 +46,16 @@ typedef struct vmm_map_target {
 _Static_assert(PAGE_SIZE != 0U && (PAGE_SIZE & (PAGE_SIZE -1U)) == 0,
 	"VMM Page must be a nonzero power of two");
 
-_Static_assert(PAGE_SIZE == PMM_FRAME_SIZE,
-	"VMM and PMM page sizes must match");
+_Static_assert(PAGE_SIZE == PMM_FRAME_SIZE && PAGE_SIZE == VMM_PAGE_SIZE,
+    "VMM, PMM and x86 page sizes must match");
+_Static_assert(ARCH_MM_BOOTSTRAP_IDENTITY_END % (1024U * 1024U) == 0U &&
+    ARCH_MM_TABLE_FRAME_LIMIT <= ARCH_MM_KERNEL_HEAP_START &&
+    ARCH_MM_KERNEL_HEAP_END <= ARCH_MM_BOOTSTRAP_IDENTITY_END &&
+    ARCH_MM_KERNEL_HEAP_END <= VMM_USER_MIN_ADDR,
+    "Paging structures must remain reachable and outside the kernel heap");
+_Static_assert(VMM_TEMP_SRC_ADDR / VMM_MAP_BATCH_SPAN == VMM_TEMP_DIR_INDEX &&
+    VMM_TEMP_DST_ADDR / VMM_MAP_BATCH_SPAN == VMM_TEMP_DIR_INDEX,
+    "Temporary mappings must stay within the reserved x86 PDE");
 
 _Static_assert(PAGE_ENTRIES * sizeof(uint32_t) == PAGE_SIZE,
 	"Page table must occupy exactly one page");
@@ -1660,9 +1668,9 @@ int vmm_test_transaction(void)
     if (a == 0U) goto cleanup;
     b = vmm_create_address_space();
     if (b == 0U) goto cleanup;
-    frame = pmm_alloc_frame_above(0x01000000U);
+    frame = pmm_alloc_frame_above(ARCH_MM_BOOTSTRAP_IDENTITY_END);
     if (frame == 0U) goto cleanup;
-    replacement = pmm_alloc_frame_above(0x01000000U);
+    replacement = pmm_alloc_frame_above(ARCH_MM_BOOTSTRAP_IDENTITY_END);
     if (replacement == 0U) goto cleanup;
 
     KASSERT(address_space_count == 2U);
@@ -1873,7 +1881,7 @@ int vmm_test_lifecycle(void)
     dirs[0] = vmm_create_address_space();
     if (dirs[0] == 0U) goto cleanup;
     count = 1U;
-    data = pmm_alloc_frame_above(VMM_USER_MIN_ADDR);
+    data = pmm_alloc_frame_above(ARCH_MM_BOOTSTRAP_IDENTITY_END);
     if (data == 0U) goto cleanup;
     int result = vmm_map_user_page(dirs[0], 0x04000000U, data, VMM_PAGE_RW);
     if (result != 0) goto cleanup;
@@ -1984,9 +1992,9 @@ int vmm_test_ownership(void)
     if (a == 0U) goto cleanup;
     b = vmm_create_address_space();
     if (b == 0U) goto cleanup;
-    frame = pmm_alloc_frame_above(VMM_USER_MIN_ADDR);
+    frame = pmm_alloc_frame_above(ARCH_MM_BOOTSTRAP_IDENTITY_END);
     if (frame == 0U) goto cleanup;
-    spare = pmm_alloc_frame_above(VMM_USER_MIN_ADDR);
+    spare = pmm_alloc_frame_above(ARCH_MM_BOOTSTRAP_IDENTITY_END);
     if (spare == 0U) goto cleanup;
 
     const uint32_t before = pmm_free_frame_count();
@@ -2207,7 +2215,7 @@ int vmm_test_tlb(void)
     volatile uint32_t *private = (volatile uint32_t *)private_va;
 
     for (uint32_t i = 0U; i < 4U; ++i) {
-        frames[i] = pmm_alloc_frame_above(VMM_USER_MIN_ADDR);
+        frames[i] = pmm_alloc_frame_above(ARCH_MM_BOOTSTRAP_IDENTITY_END);
         if (frames[i] == 0U) goto cleanup;
         if (vmm_copy_to_phys(frames[i], &pattern[i], sizeof(pattern[i])) != 0) goto cleanup;
     }

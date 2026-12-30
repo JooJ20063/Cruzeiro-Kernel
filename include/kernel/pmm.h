@@ -11,8 +11,9 @@
 #pragma once
 
 #include <stdint.h>
+#include <arch/mm_layout.h>
 
-#define PMM_FRAME_SIZE 4096U
+#define PMM_FRAME_SIZE ARCH_MM_PAGE_SIZE
 
 /*
  * Initialize the PMM using a contiguous physical range.

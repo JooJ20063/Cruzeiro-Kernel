@@ -7,9 +7,9 @@
 
 /* Constantes de alinhamento, tamanho de página e limites do Heap do Kernel */
 #define KMALLOC_ALIGN        16U
-#define KMALLOC_PAGE_SIZE    4096U
-#define KMALLOC_HEAP_START   0x00C00000U
-#define KMALLOC_HEAP_END     0x01000000U
+#define KMALLOC_PAGE_SIZE    VMM_PAGE_SIZE
+#define KMALLOC_HEAP_START   ARCH_MM_KERNEL_HEAP_START
+#define KMALLOC_HEAP_END     ARCH_MM_KERNEL_HEAP_END
 #define KMALLOC_MIN_SPLIT    32U
 #define KMALLOC_HEAP_PAGES   ((KMALLOC_HEAP_END - KMALLOC_HEAP_START) / KMALLOC_PAGE_SIZE)
 

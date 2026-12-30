@@ -26,7 +26,6 @@ C_SRCS := \
 	kernel/core/main.c \
 	kernel/core/klog.c \
 	kernel/core/panic.c \
-	kernel/mm/vmm.c \
 	kernel/mm/pmm.c \
 	kernel/mm/kmalloc.c \
 	kernel/fs/vfs.c \
@@ -51,6 +50,7 @@ C_SRCS := \
 	kernel/debug/shell_parse.c \
 	kernel/syscall/syscall.c \
 	kernel/uaccess/uaccess.c \
+	arch/x86/mm/vmm.c \
 	arch/x86/mm/paging.c \
 	arch/x86/mm/tlb.c \
 	arch/x86/cpu/idt.c \

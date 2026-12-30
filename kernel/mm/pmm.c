@@ -12,12 +12,24 @@
 #include <kernel/multiboot2.h>
 #include <kernel/irq_guard.h>
 
-#define PMM_MAX_MEMORY       (512U * 1024U * 1024U)
+#define PMM_MAX_MEMORY       ARCH_MM_PHYS_LIMIT
 #define PMM_MAX_FRAMES       (PMM_MAX_MEMORY / PMM_FRAME_SIZE)
 #define PMM_BITMAP_SIZE      (PMM_MAX_FRAMES / 8U)
 
-#define PMM_LOW_MEMORY       0x00100000U
-#define PMM_TABLE_FRAME_LIMIT 0x00C00000U
+#define PMM_LOW_MEMORY       ARCH_MM_LOW_RESERVED_END
+#define PMM_TABLE_FRAME_LIMIT ARCH_MM_TABLE_FRAME_LIMIT
+
+_Static_assert(PMM_FRAME_SIZE != 0U &&
+    (PMM_FRAME_SIZE & (PMM_FRAME_SIZE - 1U)) == 0U,
+    "PMM frame size must be a nonzero power of two");
+_Static_assert(PMM_MAX_MEMORY % PMM_FRAME_SIZE == 0U &&
+    PMM_MAX_FRAMES % 8U == 0U,
+    "PMM bitmap must cover the selected physical address range");
+_Static_assert(PMM_LOW_MEMORY % PMM_FRAME_SIZE == 0U &&
+    PMM_TABLE_FRAME_LIMIT % PMM_FRAME_SIZE == 0U &&
+    PMM_LOW_MEMORY < PMM_TABLE_FRAME_LIMIT &&
+    PMM_TABLE_FRAME_LIMIT <= PMM_MAX_MEMORY,
+    "PMM low and table frame bounds must be aligned and ordered");
 
 /*
  * Frame state invariants (used, reserved, table, user):

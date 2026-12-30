@@ -8,6 +8,11 @@ arch/
 │   ├── boot/
 │   ├── cpu/
 │   ├── include/
+│   │   └── arch/mm_layout.h
+│   ├── mm/
+│   │   ├── paging.c
+│   │   ├── tlb.c
+│   │   └── vmm.c
 │   └── linker.ld
 └── x86_64/
     ├── boot/
@@ -28,6 +33,8 @@ kernel/
 ├── debug/
 ├── fs/
 ├── mm/
+│   ├── pmm.c
+│   └── kmalloc.c
 ├── sched/
 │   ├── process.c
 │   └── task.c

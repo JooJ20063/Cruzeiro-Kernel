@@ -111,10 +111,10 @@ static int multiboot2_first_module(
 
 /* Mapeia um intervalo de memória física de forma alinhada a páginas de 4KB no VMM */
 static int map_range_flags(uintptr_t start, uintptr_t end, uint32_t flags) {
-    uintptr_t page_start = start & ~(uintptr_t)0xFFFU;
-    uintptr_t page_end = (end + 0xFFFU) & ~(uintptr_t)0xFFFU;
+    uintptr_t page_start = start & ~(uintptr_t)(VMM_PAGE_SIZE - 1U);
+    uintptr_t page_end = (end + VMM_PAGE_SIZE - 1U) & ~(uintptr_t)(VMM_PAGE_SIZE - 1U);
 
-    for (uintptr_t addr = page_start; addr < page_end; addr += 0x1000U) {
+    for (uintptr_t addr = page_start; addr < page_end; addr += VMM_PAGE_SIZE) {
         if (vmm_map_page(addr, addr, flags) != 0) {
             return -1;
         }
@@ -158,11 +158,11 @@ static void page_fault_classify(registers_t *r, uint32_t addr, uint32_t err) {
     if ((err & PF_PRESENT) && (err & PF_WRITE)) {
         vga_puts("WRITE TO READ-ONLY PAGE");
     } else if (!(err & PF_PRESENT)) {
-        uint32_t stack_guard = (r->esp & 0xFFFFF000U) - 0x1000U;
+        uint32_t stack_guard = (r->esp & ~(uint32_t)(VMM_PAGE_SIZE - 1U)) - VMM_PAGE_SIZE;
 
-        if (addr == 0 || addr < 0x1000U) {
+        if (addr == 0 || addr < VMM_PAGE_SIZE) {
             vga_puts("NULL POINTER / INVALID ACCESS");
-        } else if ((addr & 0xFFFFF000U) == stack_guard) {
+        } else if ((addr & ~(uint32_t)(VMM_PAGE_SIZE - 1U)) == stack_guard) {
             vga_puts("STACK OVERFLOW / GUARD PAGE");
         } else {
             vga_puts("NON-PRESENT PAGE / INVALID ACCESS");

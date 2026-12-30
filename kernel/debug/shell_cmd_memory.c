@@ -284,13 +284,13 @@ void shell_cmd_tmptest(void) {
         return;
     }
 
-    src_frame = pmm_alloc_frame_above(0x01000000U);
+    src_frame = pmm_alloc_frame_above(ARCH_MM_BOOTSTRAP_IDENTITY_END);
     if (src_frame == 0U) {
-        klog_warn("no free frame above 16 MiB");
+        klog_warn("no free frame above bootstrap identity window");
         return;
     }
 
-    dst_frame = pmm_alloc_frame_above(0x01000000U);
+    dst_frame = pmm_alloc_frame_above(ARCH_MM_BOOTSTRAP_IDENTITY_END);
     if (dst_frame == 0U) {
         pmm_free_frame(src_frame);
         klog_warn("second high frame unavailable");
