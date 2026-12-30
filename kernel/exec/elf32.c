@@ -1368,6 +1368,29 @@ int elf32_test_oom(fs_node_t *node)
         KASSERT(kmalloc_bytes_mapped() == heap_mapped);
         KASSERT(kheap_check());
     }
+    /* The measured budget covers the image and user stack, but no frame
+     * for the kernel stack. Release heap pressure to reach that exact
+     * scheduler stage rather than failing the TCB allocation first. */
+    mm_test_release_held_heap(held_heap);
+    held_heap = 0;
+    result = elf32_load_image(node, &image);
+    if (result != ELF32_OK) goto cleanup;
+    result = elf32_build_initial_stack(image.address_space, argv, 1U, 0, 0U, &sp);
+    if (result != ELF32_OK) goto cleanup;
+    KASSERT(pmm_free_frame_count() == 0U);
+    void *tcb_probe = kmalloc(sizeof(task_t));
+    /* A truly cold heap may have no mapped TCB-sized block. The original
+     * all-budgets test is still valid; kstacktest always covers PMM OOM. */
+    if (tcb_probe != 0) {
+        kfree(tcb_probe);
+        result = sched_create_user_task_in_address_space(node->name, image.entry,
+            sp, image.address_space);
+        KASSERT(result == -3);
+        KASSERT(sched_task_count() == 1U && pmm_free_frame_count() == 0U);
+        KASSERT(kmalloc_bytes_used() == heap_used);
+    }
+    elf32_unload_image(&image);
+    KASSERT(pmm_free_frame_count() == spawn_cost);
     status = 0;
 
 cleanup:

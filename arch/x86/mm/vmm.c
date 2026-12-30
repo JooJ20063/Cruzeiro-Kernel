@@ -23,12 +23,22 @@ _Static_assert(VMM_PAGE_PRESENT == X86_PAGING_PRESENT &&
 #define VMM_MAX_MAP_TARGETS	(VMM_MAX_ADDRESS_SPACES + 1U)
 
 /*
- * Reserva a PDE 1022 (0xFF800000 - 0xFFBFFFFF) para mapeamentos físicos temporários.
- * A PDE 1023 permanece livre para esquemas futuros de paginação recursiva.
+ * PDE 1022 (0xFF800000 - 0xFFBFFFFF) is reserved for two temporary
+ * physical slots and supervisor-only guarded kernel stack slots.
+ * PDE 1023 remains available for future recursive paging.
  */
 #define VMM_TEMP_SRC_ADDR       ARCH_MM_USER_MAX_ADDR
 #define VMM_TEMP_DST_ADDR       (VMM_TEMP_SRC_ADDR + PAGE_SIZE)
 #define VMM_TEMP_DIR_INDEX      1022U
+#define KSTACK_FIRST ARCH_MM_KERNEL_STACK_START
+#define KSTACK_SLOTS ARCH_MM_KERNEL_STACK_SLOTS
+#define KSTACK_SPAN (2U * PAGE_SIZE)
+#define KSTACK_END (KSTACK_FIRST + KSTACK_SLOTS * KSTACK_SPAN)
+
+_Static_assert(VMM_KERNEL_STACK_SIZE == PAGE_SIZE &&
+    KSTACK_FIRST == VMM_TEMP_DST_ADDR + PAGE_SIZE &&
+    KSTACK_END <= VMM_TEMP_SRC_ADDR + VMM_MAP_BATCH_SPAN &&
+    KSTACK_FIRST % KSTACK_SPAN == 0U, "Guarded stacks must fit the reserved PDE");
 
 /* Page Directory estático do Kernel (alinhado em limite de página de 4KB) */
 static uint32_t page_directory[PAGE_ENTRIES] __attribute__((aligned(4096)));
@@ -36,6 +46,8 @@ static uint32_t address_spaces[VMM_MAX_ADDRESS_SPACES];
 static uint32_t address_space_count;
 static uint8_t vmm_enabled;
 static uint8_t temp_window_ready;
+/* One allocated ordinary frame per live stack slot; zero means vacant. */
+static uint32_t kernel_stack_frames[KSTACK_SLOTS];
 
 typedef struct vmm_map_target {
 	uint32_t *directory;
@@ -160,7 +172,7 @@ static int vmm_temp_map_slot(
 
     if (!vmm_enabled ||
         !temp_window_ready ||
-        x86_paging_directory_index(virt_addr) != VMM_TEMP_DIR_INDEX) {
+        (virt_addr != VMM_TEMP_SRC_ADDR && virt_addr != VMM_TEMP_DST_ADDR)) {
         return -1;
     }
 
@@ -192,7 +204,7 @@ static void vmm_temp_unmap_slot(uintptr_t virt_addr) {
 
     if (!vmm_enabled ||
         !temp_window_ready ||
-        x86_paging_directory_index(virt_addr) != VMM_TEMP_DIR_INDEX) {
+        (virt_addr != VMM_TEMP_SRC_ADDR && virt_addr != VMM_TEMP_DST_ADDR)) {
         return;
     }
 
@@ -356,7 +368,9 @@ static int vmm_unmap_page_in_directory(
     }
 
     uint32_t table_phys = 0U;
-    if (empty) {
+    /* The temporary window's table must survive even when all stack
+     * and scratch PTEs are absent. */
+    if (empty && dir_idx != VMM_TEMP_DIR_INDEX) {
         table_phys = directory[dir_idx] & PAGE_FRAME_MASK;
         KASSERT(pmm_is_table_frame(table_phys));
         directory[dir_idx] = 0U;
@@ -589,6 +603,7 @@ void vmm_init(void) {
 
     address_space_count = 0U;
     temp_window_ready = 0U;
+    mem_zero_u32(kernel_stack_frames, KSTACK_SLOTS);
     for (uint32_t i = 0U;
          i < VMM_MAX_ADDRESS_SPACES;
          ++i) {
@@ -1377,16 +1392,20 @@ int vmm_get_page_flags_address_space(
  * keeps the frame array valid and outside the target range until return.
  * The current UP kernel serializes publication by masking interrupts.
  */
-int vmm_map_pages(
+static int vmm_map_pages_internal(
     uintptr_t virt_addr,
     const uint32_t *frames,
     uint32_t page_count,
-    uint32_t flags
+    uint32_t flags,
+    uint8_t stack_mapping
 ) {
     const uint32_t dir_idx = x86_paging_directory_index(virt_addr);
     const uint32_t table_idx = x86_paging_table_index(virt_addr);
 
-    if (dir_idx == VMM_TEMP_DIR_INDEX) {
+    if (dir_idx == VMM_TEMP_DIR_INDEX &&
+        (!stack_mapping || page_count != 1U || flags != VMM_PAGE_RW ||
+         virt_addr < KSTACK_FIRST + PAGE_SIZE || virt_addr >= KSTACK_END ||
+         (virt_addr - KSTACK_FIRST) % KSTACK_SPAN != PAGE_SIZE)) {
         return -3;
     }
     if (!frames || page_count == 0U || dir_idx >= PAGE_ENTRIES ||
@@ -1517,6 +1536,12 @@ int vmm_map_pages(
     return 0;
 }
 
+int vmm_map_pages(uintptr_t virt_addr, const uint32_t *frames,
+                  uint32_t page_count, uint32_t flags)
+{
+    return vmm_map_pages_internal(virt_addr, frames, page_count, flags, 0U);
+}
+
 int vmm_map_page(uintptr_t virt_addr, uintptr_t phys_addr, uint32_t flags)
 {
     if (x86_paging_directory_index(virt_addr) == VMM_TEMP_DIR_INDEX) {
@@ -1531,12 +1556,15 @@ int vmm_map_page(uintptr_t virt_addr, uintptr_t phys_addr, uint32_t flags)
 }
 
 /* Desfaz o mapeamento de uma página virtual no Kernel e propaga a remoção para os espaços ativos */
-int vmm_unmap_page(uintptr_t virt_addr)
+static int vmm_unmap_page_internal(uintptr_t virt_addr, uint8_t stack_mapping)
 {
     uint32_t flags = 0U;
     int kernel_result;
 
-    if (x86_paging_directory_index(virt_addr) == VMM_TEMP_DIR_INDEX) return -3;
+    if (x86_paging_directory_index(virt_addr) == VMM_TEMP_DIR_INDEX &&
+        (!stack_mapping || virt_addr < KSTACK_FIRST + PAGE_SIZE ||
+         virt_addr >= KSTACK_END ||
+         (virt_addr - KSTACK_FIRST) % KSTACK_SPAN != PAGE_SIZE)) return -3;
     if ((virt_addr & (PAGE_SIZE - 1U)) != 0U) return -2;
 
     const uintptr_t irq = irq_guard_enter();
@@ -1567,6 +1595,115 @@ int vmm_unmap_page(uintptr_t virt_addr)
     }
     irq_guard_leave(irq);
     return kernel_result;
+}
+
+int vmm_unmap_page(uintptr_t virt_addr)
+{
+    return vmm_unmap_page_internal(virt_addr, 0U);
+}
+
+static uintptr_t kstack_base(uint32_t slot)
+{
+    return KSTACK_FIRST + (uintptr_t)slot * KSTACK_SPAN + PAGE_SIZE;
+}
+
+/* Verify raw effective permissions and physical identity in every root. */
+static void kstack_verify_root(uint32_t *root, uintptr_t base, uint32_t frame)
+{
+    uint32_t flags = 0U;
+    KASSERT(x86_paging_table(root, VMM_TEMP_DIR_INDEX) != 0);
+    KASSERT(vmm_get_page_flags_in_directory(root, base - PAGE_SIZE, &flags) != 0);
+    KASSERT(vmm_translate_in_directory(root, base - PAGE_SIZE) == 0U);
+    if (frame == 0U) {
+        KASSERT(vmm_get_page_flags_in_directory(root, base, &flags) != 0);
+        KASSERT(vmm_translate_in_directory(root, base) == 0U);
+    } else {
+        KASSERT(vmm_translate_in_directory(root, base) == frame);
+        int result = vmm_get_page_flags_in_directory(root, base, &flags);
+        KASSERT(result == 0 && flags == (VMM_PAGE_PRESENT | VMM_PAGE_RW));
+    }
+}
+
+static void kstack_verify_all(uintptr_t base, uint32_t frame)
+{
+    kstack_verify_root(page_directory, base, frame);
+    for (uint32_t i = 0U; i < address_space_count; ++i)
+        kstack_verify_root(x86_paging_directory(address_spaces[i]), base, frame);
+}
+
+void *vmm_alloc_kernel_stack(void)
+{
+    const uintptr_t irq = irq_guard_enter();
+    if (!vmm_enabled || !temp_window_ready) {
+        irq_guard_leave(irq);
+        return 0;
+    }
+    uint32_t slot = 0U;
+    while (slot < KSTACK_SLOTS && kernel_stack_frames[slot] != 0U) ++slot;
+    if (slot == KSTACK_SLOTS) {
+        irq_guard_leave(irq);
+        return 0;
+    }
+    const uintptr_t base = kstack_base(slot);
+    kstack_verify_all(base, 0U);
+    const uint32_t before = pmm_free_frame_count();
+    uint32_t frame = pmm_alloc_frame();
+    if (frame == 0U) {
+        irq_guard_leave(irq);
+        return 0;
+    }
+    if (vmm_zero_phys(frame, PAGE_SIZE) != 0 ||
+        vmm_map_pages_internal(base, &frame, 1U, VMM_PAGE_RW, 1U) != 0) {
+        pmm_free_frame(frame);
+        kstack_verify_all(base, 0U);
+        KASSERT(pmm_free_frame_count() == before);
+        irq_guard_leave(irq);
+        return 0;
+    }
+    kernel_stack_frames[slot] = frame;
+    kstack_verify_all(base, frame);
+    /* All roots already contain the pinned reserved PDE. */
+    KASSERT(pmm_free_frame_count() == before - 1U);
+    irq_guard_leave(irq);
+    return (void *)base;
+}
+
+int vmm_free_kernel_stack(void *stack)
+{
+    const uintptr_t base = (uintptr_t)stack;
+    const uintptr_t irq = irq_guard_enter();
+    if (base < KSTACK_FIRST + PAGE_SIZE || base >= KSTACK_END ||
+        (base - KSTACK_FIRST) % KSTACK_SPAN != PAGE_SIZE ||
+        ((uintptr_t)&base >= base && (uintptr_t)&base < base + PAGE_SIZE)) {
+        irq_guard_leave(irq);
+        return -1;
+    }
+    uint32_t slot = (uint32_t)((base - KSTACK_FIRST) / KSTACK_SPAN);
+    uint32_t frame = kernel_stack_frames[slot];
+    if (frame == 0U) {
+        irq_guard_leave(irq);
+        return -1;
+    }
+    kstack_verify_all(base, frame);
+    const uint32_t before = pmm_free_frame_count();
+    int result = vmm_unmap_page_internal(base, 1U);
+    KASSERT(result == 0);
+    kstack_verify_all(base, 0U);
+    kernel_stack_frames[slot] = 0U;
+    pmm_free_frame(frame);
+    KASSERT(pmm_free_frame_count() == before + 1U);
+    irq_guard_leave(irq);
+    return 0;
+}
+
+uint8_t vmm_is_kernel_stack_guard(uintptr_t address)
+{
+    if (address < KSTACK_FIRST || address >= KSTACK_END ||
+        (address - KSTACK_FIRST) % KSTACK_SPAN >= PAGE_SIZE) return 0U;
+    const uintptr_t irq = irq_guard_enter();
+    uint8_t live = kernel_stack_frames[(address - KSTACK_FIRST) / KSTACK_SPAN] != 0U;
+    irq_guard_leave(irq);
+    return live;
 }
 
 /* Retorna 1 se o endereço virtual especificado estiver mapeado no CR3 atual */
@@ -2339,6 +2476,121 @@ cleanup:
     KASSERT(x86_paging_read_root() == vmm_kernel_root());
     KASSERT(address_space_count == 0U);
     KASSERT(pmm_free_frame_count() == initial);
+    irq_guard_leave(irq);
+    return status;
+}
+
+/* Independent of scheduler state; exercise allocated and inherited global
+ * mappings, actual accesses after CR3 switches, pinned tables and OOM. */
+int vmm_test_kernel_stacks(void)
+{
+    const uintptr_t irq = irq_guard_enter();
+    if (!vmm_enabled || !temp_window_ready || address_space_count != 0U ||
+        vmm_current_space() != vmm_kernel_space()) {
+        irq_guard_leave(irq);
+        return -1;
+    }
+    for (uint32_t i = 0U; i < KSTACK_SLOTS; ++i) {
+        if (kernel_stack_frames[i] != 0U) {
+            irq_guard_leave(irq);
+            return -1;
+        }
+    }
+
+    const uint32_t initial = pmm_free_frame_count();
+    void *stacks[KSTACK_SLOTS] = {0};
+    vmm_space_t a = VMM_SPACE_NONE, b = VMM_SPACE_NONE;
+    uint32_t held = 0U;
+    int status = -1;
+
+    /* Allocate before AND after creating private spaces. */
+    stacks[0] = vmm_alloc_kernel_stack();
+    if (stacks[0] == 0) goto cleanup;
+    a = vmm_create_address_space();
+    b = vmm_create_address_space();
+    if (a == VMM_SPACE_NONE || b == VMM_SPACE_NONE) goto cleanup;
+    stacks[1] = vmm_alloc_kernel_stack();
+    if (stacks[1] == 0) goto cleanup;
+
+    uintptr_t first = (uintptr_t)stacks[0];
+    uintptr_t second = (uintptr_t)stacks[1];
+    uint32_t frame = kernel_stack_frames[0];
+    KASSERT(first == kstack_base(0U) && second == kstack_base(1U));
+    KASSERT(frame != kernel_stack_frames[1]);
+    kstack_verify_all(first, frame);
+    kstack_verify_all(second, kernel_stack_frames[1]);
+    KASSERT(vmm_is_kernel_stack_guard(first - 1U));
+    KASSERT(!vmm_is_kernel_stack_guard(first));
+    /* Generic maps/unmaps may not alter stack or guard PTEs. */
+    KASSERT(vmm_map_page(first - PAGE_SIZE, frame, VMM_PAGE_RW) != 0);
+    KASSERT(vmm_map_page(first, frame, VMM_PAGE_RW) != 0);
+    KASSERT(vmm_unmap_page(first) != 0);
+    KASSERT(vmm_free_kernel_stack((void *)(first - PAGE_SIZE)) != 0);
+
+    volatile uint32_t *probe = (volatile uint32_t *)first;
+    KASSERT(*probe == 0U);
+    *probe = 0xC0DEC0DEU;
+    vmm_switch_address_space(a);
+    KASSERT(*probe == 0xC0DEC0DEU);
+    *probe = 0x12345678U;
+    vmm_switch_address_space(b);
+    KASSERT(*probe == 0x12345678U);
+
+    KASSERT(vmm_free_kernel_stack(stacks[0]) == 0);
+    stacks[0] = 0;
+    KASSERT(!vmm_is_kernel_stack_guard(first - 1U));
+    KASSERT(vmm_free_kernel_stack((void *)first) != 0);
+    stacks[0] = vmm_alloc_kernel_stack();
+    if (stacks[0] == 0) goto cleanup;
+    KASSERT((uintptr_t)stacks[0] == first && *probe == 0U);
+
+    /* Reap/destroy an address space without freeing the borrowed stacks. */
+    vmm_switch_address_space(vmm_kernel_space());
+    vmm_destroy_address_space(a);
+    a = VMM_SPACE_NONE;
+    vmm_destroy_address_space(b);
+    b = VMM_SPACE_NONE;
+    kstack_verify_all(first, kernel_stack_frames[0]);
+
+    /* Saturate the slots and prove release/reuse after capacity failure. */
+    for (uint32_t i = 2U; i < KSTACK_SLOTS; ++i) {
+        stacks[i] = vmm_alloc_kernel_stack();
+        if (stacks[i] == 0) goto cleanup;
+        KASSERT((uintptr_t)stacks[i] == kstack_base(i));
+    }
+    uint32_t saturated = pmm_free_frame_count();
+    KASSERT(vmm_alloc_kernel_stack() == 0);
+    KASSERT(pmm_free_frame_count() == saturated);
+
+    for (uint32_t i = 0U; i < KSTACK_SLOTS; ++i) {
+        KASSERT(vmm_free_kernel_stack(stacks[i]) == 0);
+        stacks[i] = 0;
+    }
+    KASSERT(pmm_free_frame_count() == initial);
+
+    /* Real physical exhaustion with vacant slots, then retry. */
+    held = mm_test_hold_free_frames();
+    KASSERT(pmm_free_frame_count() == 0U);
+    KASSERT(vmm_alloc_kernel_stack() == 0);
+    KASSERT(pmm_free_frame_count() == 0U);
+    mm_test_release_held_frames(held);
+    held = 0U;
+    KASSERT(pmm_free_frame_count() == initial);
+    stacks[0] = vmm_alloc_kernel_stack();
+    if (stacks[0] == 0) goto cleanup;
+    KASSERT((uintptr_t)stacks[0] == first);
+    status = 0;
+
+cleanup:
+    vmm_switch_address_space(vmm_kernel_space());
+    if (a != VMM_SPACE_NONE) vmm_destroy_address_space(a);
+    if (b != VMM_SPACE_NONE) vmm_destroy_address_space(b);
+    for (uint32_t i = 0U; i < KSTACK_SLOTS; ++i) {
+        if (stacks[i] != 0) KASSERT(vmm_free_kernel_stack(stacks[i]) == 0);
+    }
+    if (held != 0U) mm_test_release_held_frames(held);
+    KASSERT(pmm_free_frame_count() == initial && address_space_count == 0U);
+    KASSERT(x86_paging_table(page_directory, VMM_TEMP_DIR_INDEX) != 0);
     irq_guard_leave(irq);
     return status;
 }

@@ -47,6 +47,7 @@ void shell_cmd_vmmown(void);
 void shell_cmd_vmmclone(void);
 void shell_cmd_vmmtlb(void);
 void shell_cmd_vmmprot(void);
+void shell_cmd_kstacktest(void);
 void shell_memory_init(void);
 
 

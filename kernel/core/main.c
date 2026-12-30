@@ -55,9 +55,6 @@ static const struct exception_info exc[] = {
 #define PF_RESERVED    0x8U  // Bit reservado sobrescrito no Page Directory/Table
 #define PF_INSTR       0x10U // Falha durante busca de instrução (Instruction Fetch)
 
-#define KERNEL_STACK_LOW  0x00118000U
-#define KERNEL_STACK_HIGH 0x0011C000U
-
 /**
  * Varre a estrutura de tags do Multiboot2 enviada pelo bootloader para localizar
  * o primeiro módulo pré-carregado na memória física (utilizado para o initrd/ramfs).
@@ -103,7 +100,7 @@ static int multiboot2_first_module(
 }
 
 /* Diagnostica a causa provável de um Page Fault com base no endereço e no código de erro */
-static void page_fault_classify(registers_t *r, uint32_t addr, uint32_t err) {
+static void page_fault_classify(uint32_t addr, uint32_t err) {
     vga_puts("Type: ");
 
     if (err & PF_RESERVED) {
@@ -111,12 +108,10 @@ static void page_fault_classify(registers_t *r, uint32_t addr, uint32_t err) {
     } else if ((err & PF_PRESENT) && (err & PF_WRITE)) {
         vga_puts("WRITE TO READ-ONLY PAGE");
     } else if (!(err & PF_PRESENT)) {
-        uint32_t stack_guard = (r->esp & ~(uint32_t)(VMM_PAGE_SIZE - 1U)) - VMM_PAGE_SIZE;
-
         if (addr == 0 || addr < VMM_PAGE_SIZE) {
             vga_puts("NULL POINTER / INVALID ACCESS");
-        } else if ((addr & ~(uint32_t)(VMM_PAGE_SIZE - 1U)) == stack_guard) {
-            vga_puts("STACK OVERFLOW / GUARD PAGE");
+        } else if (x86_is_boot_stack_guard(addr) || vmm_is_kernel_stack_guard(addr)) {
+            vga_puts("KERNEL STACK GUARD PAGE");
         } else {
             vga_puts("NON-PRESENT PAGE / INVALID ACCESS");
         }
@@ -173,7 +168,7 @@ static registers_t *page_fault_handler(registers_t *r) {
     vga_puthex(r->err);
     vga_puts("\n");
 
-    page_fault_classify(r, fault_addr, r->err);
+    page_fault_classify(fault_addr, r->err);
     print_pf_error(r->err);
 
     vga_puts("\nCPU state:\n");

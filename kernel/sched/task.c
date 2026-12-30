@@ -10,7 +10,7 @@
 #include <arch/x86/tss.h>
 
 /* Tamanho do stack de kernel para cada tarefa e seletores GDT para Ring 0 e Ring 3 */
-#define KERNEL_STACK_SIZE   4096
+#define KERNEL_STACK_SIZE   VMM_KERNEL_STACK_SIZE
 #define EFLAGS_IF           0x00000202U
 #define KERNEL_CS           0x08U
 #define KERNEL_DS           0x10U
@@ -22,6 +22,7 @@ extern uint8_t _user_text_start;
 extern uint8_t _user_text_end;
 extern uint8_t _user_data_start;
 extern uint8_t _user_data_end;
+extern uint8_t stack_top;
 
 /* Variáveis estáticas de controle do escalonador Round-Robin */
 static uint32_t quantum = 10; // Quantum padrão em ticks do timer (PIT)
@@ -137,17 +138,13 @@ static void wake_sleeping_tasks(void) {
  * Essencial para que transições de interrupção em Ring 3 restaurem a pilha do Kernel.
  */
 static void update_tss_for_task(task_t *task) {
-    if (task == 0 ||
-        task->kernel_stack == 0 ||
-        task->kernel_stack_size == 0) {
+    if (task == 0 || task == &idle_task) {
+        tss_set_kernel_stack((uint32_t)(uintptr_t)&stack_top);
         return;
     }
-
-    uint32_t stack_top =
-        (uint32_t)(uintptr_t)task->kernel_stack +
-        task->kernel_stack_size;
-
-    tss_set_kernel_stack(stack_top);
+    KASSERT(task->kernel_stack != 0 && task->kernel_stack_size == KERNEL_STACK_SIZE);
+    uint32_t top = (uint32_t)(uintptr_t)task->kernel_stack + task->kernel_stack_size;
+    tss_set_kernel_stack(top);
 }
 
 /* Ativa o espaço de memória virtual pertencente ao processo da tarefa informada */
@@ -484,7 +481,8 @@ int32_t task_wait_child(int32_t *status) {
             fpu_free_task(t);
 
             if (t->kernel_stack != 0) {
-                kfree(t->kernel_stack);
+                int released = vmm_free_kernel_stack(t->kernel_stack);
+                KASSERT(released == 0);
             }
 
             process_destroy(t->process);
@@ -540,7 +538,8 @@ static void reap_zombies(void) {
             fpu_free_task(dead);
 
             if (dead->kernel_stack != 0) {
-                kfree(dead->kernel_stack);
+                int released = vmm_free_kernel_stack(dead->kernel_stack);
+                KASSERT(released == 0);
             }
 
             process_destroy(dead->process);
@@ -681,7 +680,7 @@ static int sched_create_task(
 
     mem_zero(task, sizeof(task_t));
     error = -3;
-    uint8_t *stack = (uint8_t *)kmalloc(KERNEL_STACK_SIZE);
+    uint8_t *stack = (uint8_t *)vmm_alloc_kernel_stack();
     if (stack == 0) goto free_task;
 
     error = -5;
@@ -732,7 +731,7 @@ static int sched_create_task(
 free_fpu:
     fpu_free_task(task);
 free_stack:
-    kfree(stack);
+    KASSERT(vmm_free_kernel_stack(stack) == 0);
 free_task:
     kfree(task);
 failed:

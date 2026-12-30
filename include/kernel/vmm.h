@@ -128,3 +128,11 @@ int vmm_test_clone(void);
 
 /* Real active-address-space accesses after TLB invalidation and address-space switches. */
 int vmm_test_tlb(void);
+
+/* A dedicated supervisor stack with an absent guard below it.
+ * Allocate/free are transactional on the current UP backend. */
+#define VMM_KERNEL_STACK_SIZE ARCH_MM_KERNEL_STACK_SIZE
+void *vmm_alloc_kernel_stack(void);
+int vmm_free_kernel_stack(void *base);
+uint8_t vmm_is_kernel_stack_guard(uintptr_t address);
+int vmm_test_kernel_stacks(void);

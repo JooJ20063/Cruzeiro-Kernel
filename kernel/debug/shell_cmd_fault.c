@@ -8,33 +8,12 @@
 #endif
 #include <stdint.h>
 
-/* Força recursão infinita e estouro de pilha (Stack Overflow) para teste da Guard Page */
-#if defined(__clang__)
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Winfinite-recursion"
-__attribute__((noinline, noreturn, disable_tail_calls))
-#else
-__attribute__((noinline, noreturn))
-#endif
-static void force_stack_overflow(uint32_t depth) {
-    volatile uint8_t buffer[4096];
-
-    buffer[0] = (uint8_t)depth;
-    buffer[4095] = (uint8_t)(depth >> 8);
-
-    asm volatile ("" : : "g"(buffer) : "memory");
-
-    force_stack_overflow(depth + 1);
-}
-
-#if defined(__clang__)
-#pragma clang diagnostic pop
-#endif
+#include <kernel/vmm.h>
 
 /* Comando: pfault — Provoca falhas de página deliberadas para validação do handler #PF */
 void shell_cmd_pfault(const char *arg) {
     if (arg == 0 || *arg == 0){
-        klog_warn("usage: pfault [null|readonly|text|invalid|stack]");
+        klog_warn("usage: pfault [null|readonly|text|invalid|stack|bootstack]");
         return;
     }
 
@@ -60,12 +39,26 @@ void shell_cmd_pfault(const char *arg) {
         return;
     }
 
-    if (shell_str_eq(arg, "stack")) {
-        force_stack_overflow(0);
-        return;
+#ifndef __x86_64__
+    if (shell_str_eq(arg, "stack") || shell_str_eq(arg, "bootstack")) {
+        extern uint8_t boot_stack_guard;
+        uintptr_t guard = (uintptr_t)&boot_stack_guard;
+        if (shell_str_eq(arg, "stack")) {
+            void *stack = vmm_alloc_kernel_stack();
+            if (stack == 0) {
+                klog_warn("pfault: no stack available");
+                return;
+            }
+            guard = (uintptr_t)stack - VMM_PAGE_SIZE;
+        }
+        /* Touch the guard from an intact stack so the CPU can push the
+         * exception frame. A real overflow needs a double-fault stack. */
+        asm volatile ("movl %1, (%0)" : : "r"(guard), "r"(0xDEADBEEFU) : "memory");
+        kernel_panic("pfault: unexpected successful guard write", 0);
     }
+#endif
 
-    klog_warn("usage: pfault [null|readonly|text|invalid|stack]");
+    klog_warn("usage: pfault [null|readonly|text|invalid|stack|bootstack]");
 }
 
 /* Comando: panic — Provoca parada de emergência do Kernel por diferentes causas */

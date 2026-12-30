@@ -23,3 +23,9 @@
 #define ARCH_MM_KERNEL_HEAP_END       0x01000000U
 #define ARCH_MM_USER_MIN_ADDR         0x01000000U
 #define ARCH_MM_USER_MAX_ADDR         0xFF800000U
+
+/* Supervisor-only guarded kernel stacks, inside the reserved high PDE.
+ * First two pages belong exclusively to the temporary physical window. */
+#define ARCH_MM_KERNEL_STACK_START    0xFF802000U
+#define ARCH_MM_KERNEL_STACK_SLOTS     128U
+#define ARCH_MM_KERNEL_STACK_SIZE     ARCH_MM_PAGE_SIZE

@@ -64,9 +64,13 @@ hang:
     jmp hang
 
 
-.section .bss
-.align 16
-stack_bottom:
+.section .bss.boot_stack, "aw", @nobits
+.align 4096
+.global boot_stack_guard
+boot_stack_guard:
+    .skip 4096
+.global boot_stack_bottom
+boot_stack_bottom:
     .skip 16384
 .global stack_top
 stack_top:

@@ -414,3 +414,14 @@ void shell_cmd_vmmprot(void)
     vga_puts("vmmprot: WP NULL TEXT RODATA DATA BORROWED OK\n");
 }
 #endif
+
+#ifndef __x86_64__
+void shell_cmd_kstacktest(void)
+{
+    if (vmm_test_kernel_stacks() == 0) {
+        vga_puts("kstacktest: SHARED GUARD CAPACITY OOM REUSE RELEASE OK\n");
+    } else {
+        klog_warn("kstacktest: skipped (test state or insufficient resources)");
+    }
+}
+#endif

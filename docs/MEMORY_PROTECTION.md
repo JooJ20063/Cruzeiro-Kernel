@@ -29,9 +29,9 @@ the legacy clone routine, not sharing those pages with Ring 3 processes.
 
 Privileged physical copy operations and explicit supervisor map operations
 remain trusted mechanisms. These checks are not a defense against arbitrary
-Ring 0 code. The current kernel stack does not have a dedicated unmapped guard
-page; the older `pfault stack` recursion is not a safe guard-page test.
-The ELF startup stack has its own guard, described below.
+Ring 0 code. ELF startup stacks and kernel stacks have separate guard
+mechanisms, described below. Do not deliberately overflow a running Ring 0
+stack without a dedicated emergency exception stack.
 
 ## QEMU acceptance (M4.1)
 
@@ -99,6 +99,58 @@ jumps over the guard. The legacy linked Ring 3 template stack and Ring 0
 stacks are separate mechanisms; this milestone does not claim guard
 coverage for those. A future user heap/mmap API must respect the same
 reservation.
+
+## Kernel stack guards (M4.3)
+
+The x86 backend reserves 128 two-page slots starting at `0xFF802000`,
+immediately after the two temporary physical mapping pages. Each live slot
+has an absent 4 KiB guard followed by a supervisor RW 4 KiB stack. The
+temporary window's PDE is pinned in every address space, including when all
+its PTEs are absent. Generic mapping APIs still reject the entire reserved PDE;
+only the dedicated stack allocator may install/remove stack PTEs.
+
+- Allocation zeroes one ordinary physical frame, publishes its supervisor
+  mapping in all registered roots, and records the frame only on success.
+  No physical frame is allocated for the guard.
+- New address spaces inherit the supervisor mappings; neither clones nor
+  their teardown own the stack frames. The scheduler owns stack lifetime.
+- Cleanup rejects an invalid, vacant, guard or currently executing stack.
+  Removal precedes TLB invalidation and physical release; the IRQ guard
+  serializes updates on the current UP target.
+- The scheduler uses this allocator instead of kmalloc, including rollback,
+  zombie collection and orphan reaping. The stack remains mapped across
+  execve CR3 changes. Idle restores the bootstrap stack top in the TSS.
+- The bootstrap stack remains 16 KiB; a page-aligned physical page reserved
+  within the kernel image immediately below it is unmapped during protection
+  setup and checked in inherited roots. This boot guard costs one reserved
+  image frame; it is not a PMM allocation.
+
+Acceptance:
+- On a clean idle shell: `pmm`, `kstacktest`, `vmmprot`, `elfguard`,
+  `elfoom`, `pmm`. Expect
+  `kstacktest: SHARED GUARD CAPACITY OOM REUSE RELEASE OK` and unchanged
+  free-frame count. The diagnostic fills all 128 slots, tests physical OOM
+  with vacant slots, proves public mapping APIs cannot modify the stack
+  area, and tests real reads across CR3 changes and zeroed reuse.
+  The ELF OOM test also exercises scheduler stack PMM failure when a
+  TCB-sized heap block is already mapped.
+- Run `ring3as`, `ring3test`, `elfrun /bin/execprobe`,
+  `elfrun /bin/stackprobe`; collect all completed tasks with `waittest`.
+  Confirm `vmm spaces=0`, `pmm`, `kheap`, `kheapcheck`; repeat to
+  distinguish heap growth from a leak. `ps` shows live task stacks in the
+  guarded high virtual region, rather than the heap.
+- Separate boots: `pfault stack` writes into a reserved live test slot's
+  guard while executing on an intact bootstrap stack; `pfault bootstack`
+  writes to the bootstrap guard. Both must report #PF code 0x2 with
+  `KERNEL STACK GUARD PAGE` classification. Exit QEMU (Ctrl+A, X) after
+  each fatal test.
+
+A genuine stack overflow may leave insufficient space to enter the #PF
+handler on i386. A dedicated double-fault task/exception stack remains
+required for reliable reporting of that condition, rather than a possible
+triple fault. These tests access guards from a healthy kernel stack and
+do not claim recovery from an actual Ring 0 overflow. A jump that skips the
+guard is also not detected by a single absent page.
 
 ## Timer Hardening
 

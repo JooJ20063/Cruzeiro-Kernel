@@ -14,6 +14,7 @@ extern uint8_t _user_text_start, _user_text_end;
 extern uint8_t _user_data_start, _user_data_end;
 extern uint8_t _data_start, _data_end;
 extern uint8_t _bss_start, _bss_end;
+extern uint8_t boot_stack_guard, boot_stack_bottom, stack_top;
 
 /* Harmless dedicated supervisor-only target for real Ring 3 fault tests. */
 volatile uint32_t x86_protection_probe = 0xC0DEC0DEU;
@@ -44,6 +45,12 @@ static uintptr_t section_page_end(const boot_section_t *section)
     return (end + VMM_PAGE_SIZE - 1U) & ~(uintptr_t)(VMM_PAGE_SIZE - 1U);
 }
 
+uint8_t x86_is_boot_stack_guard(uintptr_t address)
+{
+    return address >= (uintptr_t)&boot_stack_guard &&
+           address < (uintptr_t)&boot_stack_bottom;
+}
+
 static void verify_sections(vmm_space_t space, uint8_t borrowed)
 {
     uint32_t flags = 0U;
@@ -57,6 +64,11 @@ static void verify_sections(vmm_space_t space, uint8_t borrowed)
 
         for (uintptr_t va = (uintptr_t)section->start; va < end;
              va += VMM_PAGE_SIZE) {
+            if (x86_is_boot_stack_guard(va)) {
+                KASSERT(vmm_get_page_flags_address_space(space, va, &flags) != 0);
+                KASSERT(vmm_translate_address_space(space, va) == 0U);
+                continue;
+            }
             KASSERT(vmm_translate_address_space(space, va) == va);
             int result = vmm_get_page_flags_address_space(space, va, &flags);
             KASSERT(result == 0 && flags == expected);
@@ -84,6 +96,14 @@ void x86_protect_boot_sections(void)
             KASSERT(result == 0);
         }
     }
+    const uintptr_t guard = (uintptr_t)&boot_stack_guard;
+    KASSERT(guard >= (uintptr_t)&_bss_start &&
+            (guard & (VMM_PAGE_SIZE - 1U)) == 0U &&
+            (uintptr_t)&boot_stack_bottom == guard + VMM_PAGE_SIZE &&
+            (uintptr_t)&stack_top == (uintptr_t)&boot_stack_bottom + 16384U &&
+            (uintptr_t)&stack_top <= (uintptr_t)&_bss_end);
+    int result = vmm_unmap_page(guard);
+    KASSERT(result == 0);
     verify_sections(vmm_kernel_space(), 0U);
 }
 
