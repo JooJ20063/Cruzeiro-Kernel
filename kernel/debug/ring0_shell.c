@@ -1,4 +1,5 @@
 #include <kernel/ring0_shell.h>
+#include <kernel/assert.h>
 #include "shell_internal.h"
 #include <kernel/vga.h>
 #include <kernel/klog.h>
@@ -43,6 +44,13 @@ extern void enter_ring3(uint32_t entry, uint32_t user_stack);
 /* Estado global do buffer de linha de comando e slots de alocação de teste do Heap */
 static char line[SHELL_BUF];
 static uint32_t line_len;
+static uint8_t line_discard;
+
+/* Single CPU: both ends run with local IRQs disabled. One bounded batch
+ * covers multiple UART interrupts before the scheduler returns to idle. */
+static char pending[2U * SHELL_BUF];
+static uint32_t pending_len;
+static uint8_t pending_overflow;
 
 /* Exibe o prompt de comando no terminal VGA ($ ) com destaque em Ciano */
 static void shell_prompt(void) {
@@ -54,6 +62,7 @@ static void shell_prompt(void) {
 /* Restaura o foco e o buffer de entrada do Shell quando devolvido pelo TTY */
 void ring0_shell_resume_input(void) {
     line_len = 0U;
+    line_discard = 0U;
     vga_puts("\n[tty] input focus returned to kernel shell");
     shell_prompt();
 }
@@ -139,16 +148,60 @@ void ring0_shell_resume_input(void) {
 
 /* Inicializa as variáveis do Shell de diagnósticos e exibe a mensagem pronta */
 void ring0_shell_init(void) {
-    line_len = 0;
-
+    line_len = pending_len = 0U;
+    pending_overflow = line_discard = 0U;
     shell_memory_init();
 
     klog_info("shell ready (type 'help')");
     shell_prompt();
 }
 
-/* Handler de entrada de caractere vindo do teclado/serial para tratamento no Shell */
+void ring0_shell_enqueue(char c)
+{
+    if (pending_len == sizeof(pending)) {
+        /* Never run a truncated command, even if a later byte is Enter. */
+        pending_len = 0U;
+        pending_overflow = 1U;
+    }
+    pending[pending_len++] = c;
+}
+
+void ring0_shell_drain(void)
+{
+    if (pending_len == 0U) return;
+    KASSERT(sched_current_task() == 0U && sched_current_pid() == 0U);
+    KASSERT(vmm_current_space() == vmm_kernel_space());
+    if (pending_overflow) {
+        pending_overflow = 0U;
+        line_len = 0U;
+        line_discard = 1U;
+    }
+    for (uint32_t i = 0U; i < pending_len; ++i) {
+        /* A command in this batch may have given focus to a new ELF. */
+        if (tty1_input_focus() == TTY_INPUT_FOCUS_TTY1) {
+            if ((uint8_t)pending[i] == 0x1DU) {
+                tty1_set_input_focus(TTY_INPUT_FOCUS_SHELL);
+                ring0_shell_resume_input();
+            } else {
+                tty1_receive_char(pending[i]);
+            }
+        } else {
+            ring0_shell_on_key(pending[i]);
+        }
+    }
+    pending_len = 0U;
+}
+
 void ring0_shell_on_key(char c) {
+    if (line_discard) {
+        if (c == '\n') {
+            line_discard = 0U;
+            line_len = 0U;
+            klog_warn("shell: input too long; command discarded");
+            shell_prompt();
+        }
+        return;
+    }
     if (c == '\r') {
         return;
     }
@@ -188,5 +241,7 @@ void ring0_shell_on_key(char c) {
     if (line_len < (SHELL_BUF - 1)) {
         line[line_len++] = c;
         vga_putc(c);
+    } else {
+        line_discard = 1U;
     }
 }

@@ -170,7 +170,7 @@ static void input_route_char(char c) {
     if (tty1_input_focus() == TTY_INPUT_FOCUS_TTY1) {
         tty1_receive_char(c);
     } else {
-        ring0_shell_on_key(c);
+        ring0_shell_enqueue(c);
     }
 }
 

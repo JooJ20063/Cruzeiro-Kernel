@@ -391,14 +391,14 @@ void kernel_main(uint32_t mb_info_addr) {
    vga_puts(vmm_wp_is_enabled() ? "ON" : "OFF");
    vga_puts(" null-guard=ON ramfs=ON devfs=ON\n");
 
-   /* Habilita interrupções de hardware na CPU x86 (Assembly 'sti') */
-   asm volatile ("sti");
-
-   /* Inicializa o Shell interativo em Ring 0 */
+   /* Initialize before accepting input. The shell must run as PID 0, not
+    * as the task whose kernel stack happened to take a keyboard/COM1 IRQ.
+    * Keep the existing non-preemptible monitor semantics. STI's interrupt
+    * shadow covers HLT so input cannot be lost between drain and sleep. */
    ring0_shell_init();
-
-   /* Loop ocioso do Kernel (Kernel Idle Loop) em instrução HLT */
-   for(;;) {
-       asm volatile ("hlt");
+   for (;;) {
+       asm volatile ("cli" : : : "memory");
+       ring0_shell_drain();
+       asm volatile ("sti; hlt" : : : "memory");
    }
 }

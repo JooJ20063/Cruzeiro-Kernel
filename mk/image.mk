@@ -17,3 +17,10 @@ run: iso
 
 run-serial: iso
 	qemu-system-i386 -cdrom $(ISO_IMAGE) -boot d -m 128M -nographic
+
+.PHONY: test-mm-qemu
+QEMU_I386 ?= qemu-system-i386
+MM_CYCLES ?= 2
+test-mm-qemu: iso
+	python3 tests/mm/qemu_serial.py --qemu "$(QEMU_I386)" --iso "$(ISO_IMAGE)" \
+		--log-dir "$(BUILD_DIR)/mm-qemu" --cycles "$(MM_CYCLES)"

@@ -233,3 +233,47 @@ the production heap and simulated PMM/VMM are covered by the host
 suite. QEMU should report `ring3clean: FIXTURE RELEASE OK bytes=464`
 and `mmaccount: FRAMES HEAP USED OK` after cleanup; repeat without
 resetting the baseline to detect accumulated losses.
+
+## M5.2: repeatable x86 memory regression
+
+Run from the repository root on Linux with the ISO toolchain, Python 3
+(standard library only) and qemu-system-i386:
+
+```sh
+make test-mm-qemu
+# Optional longer run with the same baseline:
+make test-mm-qemu MM_CYCLES=5
+```
+
+This builds the normal ISO. The runner uses TCG, 128 MiB, one virtual
+CPU, serial stdio, no network or host disks, and a fresh VM for each
+fatal probe. It terminates only the processes it launched. No interactive
+QEMU session is required. Serial logs under build/mm-qemu/ are replaced
+on the next run. The default timeout is 60 seconds per expected marker;
+for a slow host, after building the ISO use
+`python3 tests/mm/qemu_serial.py --timeout 120`.
+
+1. Check boot flags and 11 shell diagnostics including real OOM,
+   high frames, TLB invalidation and guarded stacks. Require an unchanged
+   PMM/heap snapshot.
+2. Run the five-child workload at least twice in one boot. Do not
+   insert sleeps between commands: the shell prompt can precede async
+   task output. Wait for completion markers and verify the actual PIDs,
+   PID 0 parentage, zombie status and exit codes before and during reap.
+   Confirm zero private spaces, heap integrity, release of the RAMFS
+   fixture, and independently recompute frame conservation. The only
+   expected `FAIL HEAP_USED_DELTA` is the deliberate pre-cleanup
+   measurement with 464 bytes still live. Require a stable post-cleanup
+   snapshot across cycles, without baking in a build-specific PMM count.
+3. Check real Ring 3 protection and null faults, TTY foreground input
+   and return to the shell, and verify no residual allocation.
+4. Boot twice more, one overflow per VM. Check emergency TSS markers,
+   guard addresses, error zero, and no immediate guest exit/reboot.
+   A halt marker is not a claim of recovery or a test of every #DF.
+
+A failure exits nonzero with the stage and log path. This complements
+the host suites; it is not run by the default build or by make check.
+The fast serial workload exposed a parentage bug: executing a command
+during IRQ4 could make the second address-space probe (PID 2) the
+parent of ring3test. Deferring command dispatch to idle keeps process
+ownership and memory cleanup independent of input timing.
