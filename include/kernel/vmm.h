@@ -33,6 +33,7 @@
 /* Inicialização e verificação de estado do VMM */
 void vmm_init(void);
 uint8_t vmm_is_enabled(void);     // Verifica se o bit de paginação (PG - bit 31 do CR0) está ativo
+uintptr_t vmm_fault_address(void);  // Endereço da falha de página atual
 uint8_t vmm_wp_is_enabled(void);  // Verifica se o bit de proteção contra escrita (WP - bit 16 do CR0) está ativo
 
 /* Gerenciamento do registrador de controle de paginação (CR3) */
@@ -121,3 +122,6 @@ int vmm_test_ownership(void);
 
 /* Diagnostico Ring 0: clonagem atomica e rollback por OOM real. */
 int vmm_test_clone(void);
+
+/* Real active-address-space accesses after TLB invalidation and CR3 switches. */
+int vmm_test_tlb(void);

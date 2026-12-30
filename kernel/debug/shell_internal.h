@@ -44,6 +44,7 @@ void shell_cmd_vmmtrans(void);
 void shell_cmd_vmmlife(void);
 void shell_cmd_vmmown(void);
 void shell_cmd_vmmclone(void);
+void shell_cmd_vmmtlb(void);
 void shell_memory_init(void);
 
 

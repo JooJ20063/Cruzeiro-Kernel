@@ -388,3 +388,15 @@ void shell_cmd_vmmclone(void)
     }
 }
 #endif
+
+#ifndef __x86_64__
+void shell_cmd_vmmtlb(void)
+{
+    int result = vmm_test_tlb();
+    if (result == 0) {
+        vga_puts("vmmtlb: BATCH REMAP UNMAP CR3 PRIVATE OK\n");
+    } else {
+        vga_puts("vmmtlb: skipped (test state or insufficient resources)\n");
+    }
+}
+#endif

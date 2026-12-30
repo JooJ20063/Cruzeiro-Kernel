@@ -191,16 +191,9 @@ static void print_pf_error(uint32_t err) {
     vga_puts("\n");
 }
 
-/* Lê o registrador de controle CR2 (contém o endereço virtual que causou o Page Fault) */
-static uint32_t read_cr2(void) {
-    uint32_t value;
-    asm volatile ("mov %%cr2, %0" : "=r"(value));
-    return value;
-}
-
 /* Handler específico da exceção #PF (Page Fault - Vetor 14) */
 static registers_t *page_fault_handler(registers_t *r) {
-    uint32_t fault_addr = read_cr2();
+    uint32_t fault_addr = (uint32_t)vmm_fault_address();
 
     /* Se a falha ocorreu em Ring 3, encerra apenas a tarefa ofensora e evita o Kernel Panic */
     if ((r->cs & 0x3U) == 0x3U) {

@@ -51,6 +51,8 @@ C_SRCS := \
 	kernel/debug/shell_parse.c \
 	kernel/syscall/syscall.c \
 	kernel/uaccess/uaccess.c \
+	arch/x86/mm/paging.c \
+	arch/x86/mm/tlb.c \
 	arch/x86/cpu/idt.c \
 	arch/x86/cpu/irq.c \
 	arch/x86/cpu/pic.c \

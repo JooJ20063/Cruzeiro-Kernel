@@ -428,6 +428,14 @@ Page-directory and page-table frames are still allocated below 12 MiB so the cur
 
 Virtual page zero remains unmapped as protection against null pointer dereferences.
 
+### x86 paging and TLB boundary (M3.1)
+
+- `arch/x86/mm/paging.c` and `arch/x86/include/arch/x86/paging.h`: non-PAE page-table geometry, CR3 load/read, paging and write-protect enablement, CR2 fault address.
+- `arch/x86/mm/tlb.c` and `arch/x86/include/arch/x86/tlb.h`: local CPU page/range invalidation after final PDE/PTE publication. Loading a different CR3 discards the previous non-global translations.
+- `kernel/mm/vmm.c`: address-space lifecycle, mapping transactions, permission policy and frame ownership. The public API in `include/kernel/vmm.h` remains the caller contract; its x86-specific root/address conventions still need a separate migration before another architecture is implemented.
+
+The current x86 VMM is serialized with nested local IRQ guards. No SMP shootdown, PCID, PAE, or x86-64 implementation is implied. `vmmtlb` exercises actual volatile accesses after batch replacement, last-PTE removal/recreation and switches between private address spaces; it also checks frame recovery.
+
 ---
 
 ## 14. Memory Protection
