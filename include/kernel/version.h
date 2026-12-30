@@ -14,6 +14,8 @@
 #define CZK_SHORT_NAME "CZK"
 #define CZK_ARCH "x86"
 #define CZK_VERSION "0.1.1-dev"
+/* Pin this separately if the userspace release diverges. */
+#define CZK_INITRD_VERSION CZK_VERSION
 #define LICENSE "Apache-2.0"
 
 #endif

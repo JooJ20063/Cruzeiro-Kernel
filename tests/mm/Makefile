@@ -28,9 +28,10 @@ HEADERS := $(ROOT)/arch/x86/include/arch/mm_layout.h \
 
 TARGET := $(BUILD)/test_pmm
 SAN_TARGET := $(BUILD)/test_pmm_sanitize
-HEAP_SRC := $(ROOT)/kernel/mm/kmalloc.c $(ROOT)/kernel/fs/vfs.c $(ROOT)/kernel/fs/ramfs.c
+HEAP_SRC := $(ROOT)/kernel/mm/kmalloc.c $(ROOT)/kernel/fs/vfs.c $(ROOT)/kernel/fs/ramfs.c $(ROOT)/kernel/fs/initrd.c
 HEAP_TEST := test_heap.c
-HEAP_HEADERS := $(ROOT)/arch/x86/include/arch/mm_layout.h \
+HEAP_HEADERS := $(ROOT)/include/kernel/initrd.h $(ROOT)/include/kernel/version.h \
+                $(ROOT)/arch/x86/include/arch/mm_layout.h \
                 $(ROOT)/include/kernel/kmalloc.h \
                 $(ROOT)/include/kernel/vmm.h \
                 $(ROOT)/include/kernel/pmm.h \
@@ -45,6 +46,11 @@ HEAP_SAN_TARGET := $(BUILD)/test_heap_sanitize
 ACCOUNT_TARGET := $(BUILD)/test_account
 ACCOUNT_SAN_TARGET := $(BUILD)/test_account_sanitize
 ACCOUNT_HEADERS := $(ROOT)/include/kernel/mm_account.h
+
+INITRD_SRC := $(ROOT)/kernel/fs/initrd.c ../boot/test_initrd.c
+INITRD_HEADERS := $(ROOT)/include/kernel/initrd.h $(ROOT)/include/kernel/version.h
+INITRD_TARGET := $(BUILD)/test_initrd
+INITRD_SAN_TARGET := $(BUILD)/test_initrd_sanitize
 
 SAN_FLAGS := -fsanitize=address,undefined \
              -fno-omit-frame-pointer \
@@ -80,16 +86,24 @@ $(ACCOUNT_TARGET): test_account.c $(ACCOUNT_HEADERS) | $(BUILD)
 $(ACCOUNT_SAN_TARGET): test_account.c $(ACCOUNT_HEADERS) | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SAN_FLAGS) test_account.c $(LDFLAGS) $(SAN_FLAGS) -o $@
 
-test: $(TARGET) $(HEAP_TARGET) $(ACCOUNT_TARGET)
+$(INITRD_TARGET): $(INITRD_SRC) $(INITRD_HEADERS) | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(INITRD_SRC) $(LDFLAGS) -o $@
+
+$(INITRD_SAN_TARGET): $(INITRD_SRC) $(INITRD_HEADERS) | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(SAN_FLAGS) $(INITRD_SRC) $(LDFLAGS) -o $@
+
+test: $(TARGET) $(HEAP_TARGET) $(ACCOUNT_TARGET) $(INITRD_TARGET)
 	$(TARGET)
 	$(HEAP_TARGET)
 	$(ACCOUNT_TARGET)
+	$(INITRD_TARGET)
 
-sanitize: $(SAN_TARGET) $(HEAP_SAN_TARGET) $(ACCOUNT_SAN_TARGET)
+sanitize: $(SAN_TARGET) $(HEAP_SAN_TARGET) $(ACCOUNT_SAN_TARGET) $(INITRD_SAN_TARGET)
 	$(SAN_TARGET)
 	$(HEAP_SAN_TARGET)
 	$(ACCOUNT_SAN_TARGET)
+	$(INITRD_SAN_TARGET)
 
 clean:
-	rm -f $(TARGET) $(SAN_TARGET) $(HEAP_TARGET) $(HEAP_SAN_TARGET) $(ACCOUNT_TARGET) $(ACCOUNT_SAN_TARGET)
+	rm -f $(TARGET) $(SAN_TARGET) $(HEAP_TARGET) $(HEAP_SAN_TARGET) $(ACCOUNT_TARGET) $(ACCOUNT_SAN_TARGET) $(INITRD_TARGET) $(INITRD_SAN_TARGET)
 

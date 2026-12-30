@@ -24,3 +24,8 @@ MM_CYCLES ?= 2
 test-mm-qemu: iso
 	python3 tests/mm/qemu_serial.py --qemu "$(QEMU_I386)" --iso "$(ISO_IMAGE)" \
 		--log-dir "$(BUILD_DIR)/mm-qemu" --cycles "$(MM_CYCLES)"
+
+.PHONY: test-initrd-qemu
+test-initrd-qemu: $(KERNEL_X86) $(INITRD_IMAGE)
+	python3 tests/boot/initrd_qemu.py --qemu "$(QEMU_I386)" --kernel "$(KERNEL_X86)" \
+		--archive "$(INITRD_IMAGE)" --log-dir "$(BUILD_DIR)/initrd-qemu"

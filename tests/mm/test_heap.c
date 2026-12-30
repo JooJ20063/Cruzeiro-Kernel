@@ -306,7 +306,7 @@ static void test_nested_irq_state(void)
 static void test_ring3_fixture_accounting(void)
 {
     const uint8_t payload[] = "CZK userspace file I/O works\n";
-    init_ramfs(0U, 0U);
+    CHECK(init_ramfs(0U, 0U) == NULL);
     mm_account_t base = { free_frames, kmalloc_bytes_mapped(), kmalloc_bytes_used() };
     CHECK(vfs_resolve("/ring3.txt") == NULL);
     for (unsigned i = 0U; i < 3U; ++i) {

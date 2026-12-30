@@ -523,6 +523,50 @@ A partir daí subsistemas podem fazer alocações dinâmicas para `task_t`, stac
 
 O kernel inicializa o filesystem em RAM. Isso permite representar arquivos e diretórios mesmo sem um driver de disco físico completo.
 
+### D09: versão do initrd
+
+No CZK_x86, o primeiro módulo Multiboot2 é obrigatório. O GRUB entrega
+`/boot/initrd.tar`. Antes de importar os arquivos, o kernel percorre a
+cópia em memória e exige exatamente um arquivo regular na raiz chamado
+`initrd.manifest`. Exemplo (ASCII, LF inclusive no fim, sem NUL):
+
+```text
+CZK-INITRD/1
+arch=x86
+version=0.1.1-dev
+```
+
+O formato, a ordem e os valores são exatos. O limite é de 128 bytes.
+O gerador nativo (`HOSTCC`) e o kernel usam os mesmos headers:
+`include/kernel/initrd.h` e `include/kernel/version.h`.
+`CZK_INITRD_VERSION` acompanha `CZK_VERSION` por padrão. Altere a versão
+esperada quando houver quebra de compatibilidade: duas imagens com a
+mesma versão declarada não são distinguidas pelo identificador do commit.
+
+O leitor aceita o subconjunto USTAR do build: arquivos regulares e
+diretórios, nomes relativos canônicos de até 100 bytes sem prefixo,
+tamanhos em octal e ao menos dois blocos nulos no fim. Não aceita links,
+PAX, caminhos absolutos, componentes vazios, `.` ou `..`. O manifesto é
+metadado e não é exportado no RAMFS. O conteúdo dos demais arquivos
+continua referenciando a cópia do TAR em memória.
+
+Ausência do módulo ou manifesto, duplicação, incompatibilidade, erro de
+formato ou falha na montagem causam panic antes do shell e do userspace.
+Esse controle detecta incompatibilidade declarada, não autentica a
+origem da imagem nem verifica assinaturas dos binários.
+
+```sh
+make iso
+tar -xOf build/initrd.tar initrd.manifest
+make -C tests/mm test
+make test-initrd-qemu
+```
+
+O último alvo cria ISOs temporárias para o boot válido e sete rejeições:
+sem módulo, sem manifesto, formato inválido, manifesto duplicado, versão
+ou arquitetura incompatível e TAR truncado. Logs: `build/initrd-qemu/`.
+O workflow também roda a regressão de memória na ISO de produção.
+
 No futuro, o VFS pode servir como abstração comum para RAMFS, storage ATA, outros filesystems e devices.
 
 # Parte XIII — Interrupções habilitadas

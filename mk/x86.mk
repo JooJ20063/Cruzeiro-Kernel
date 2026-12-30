@@ -1,4 +1,5 @@
 CC ?= gcc
+HOSTCC ?= cc
 AS ?= as
 LD ?= ld
 
@@ -30,6 +31,7 @@ C_SRCS := \
 	kernel/mm/kmalloc.c \
 	kernel/fs/vfs.c \
 	kernel/fs/fd.c \
+	kernel/fs/initrd.c \
 	kernel/fs/ramfs.c \
 	kernel/fs/devfs.c \
 	kernel/fs/tty.c \
@@ -96,10 +98,16 @@ $(USER_ELF_DIR)/%.o: tests/elf/%.c
 $(USER_ELF_DIR)/%: $(USER_ELF_DIR)/%.o $(USER_CRT0_OBJ) tests/elf/user.ld
 	$(LD) -m elf_i386 -T tests/elf/user.ld -o $@ $(USER_CRT0_OBJ) $<
 
-$(INITRD_IMAGE): $(USER_PROGRAMS)
+$(BUILD_DIR)/initrd-manifest: tools/initrd_manifest.c include/kernel/initrd.h include/kernel/version.h
+	@mkdir -p $(dir $@)
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -idirafter include $< -o $@
+
+$(INITRD_IMAGE): $(USER_PROGRAMS) $(BUILD_DIR)/initrd-manifest mk/x86.mk
 	rm -rf $(INITRD_ROOT)
 	mkdir -p $(INITRD_ROOT)/bin
 	cp $(USER_PROGRAMS) $(INITRD_ROOT)/bin/
-	tar --format=ustar -C $(INITRD_ROOT) -cf $@ $(addprefix bin/,$(USER_PROGRAM_NAMES))
+	$(BUILD_DIR)/initrd-manifest > $(INITRD_ROOT)/initrd.manifest
+	tar --format=ustar -C $(INITRD_ROOT) -cf $@.tmp initrd.manifest $(addprefix bin/,$(USER_PROGRAM_NAMES))
+	mv $@.tmp $@
 
 -include $(DEPS)

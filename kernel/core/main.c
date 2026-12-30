@@ -74,27 +74,25 @@ static int multiboot2_first_module(
     }
 
     total_size = *(uint32_t *)(uintptr_t)mb_info_addr;
-    info_end = (uintptr_t)mb_info_addr + (uintptr_t)total_size;
+    if (total_size < 16U || (total_size & 7U) != 0U ||
+        total_size > UINT32_MAX - mb_info_addr) return -1;
+    info_end = (uintptr_t)mb_info_addr + total_size;
     tag = (struct multiboot2_tag *)((uintptr_t)mb_info_addr + 8U);
 
-    while ((uintptr_t)tag < info_end &&
-           tag->type != MULTIBOOT2_TAG_END) {
+    while (info_end - (uintptr_t)tag >= sizeof(*tag)) {
+        if (tag->type == MULTIBOOT2_TAG_END) break;
+        if (tag->size < sizeof(*tag) || tag->size > info_end - (uintptr_t)tag)
+            return -1;
         if (tag->type == MULTIBOOT2_TAG_MODULE) {
-            struct multiboot2_tag_module *module =
-                (struct multiboot2_tag_module *)tag;
-
-            if (module->mod_end > module->mod_start) {
-                *start_out = (uintptr_t)module->mod_start;
-                *end_out = (uintptr_t)module->mod_end;
-                return 0;
-            }
+            const struct multiboot2_tag_module *module =
+                (const struct multiboot2_tag_module *)tag;
+            if (tag->size < sizeof(*module) || module->mod_end <= module->mod_start)
+                return -1;
+            *start_out = module->mod_start;
+            *end_out = module->mod_end;
+            return 0;
         }
-
-        /* Avança para a próxima tag respeitando o alinhamento de 8 bytes */
-        tag = (struct multiboot2_tag *)(
-            ((uintptr_t)tag + tag->size + 7U) &
-            ~(uintptr_t)7U
-        );
+        tag = (struct multiboot2_tag *)((uintptr_t)tag + ((tag->size + 7U) & ~7U));
     }
 
     return -1;
@@ -325,11 +323,9 @@ void kernel_main(uint32_t mb_info_addr) {
    fpu_init();
 
    /* Localiza módulo initrd nos dados repassados pelo bootloader */
-   (void)multiboot2_first_module(
-       mb_info_addr,
-       &initrd_phys_start,
-       &initrd_phys_end
-   );
+   if (multiboot2_first_module(mb_info_addr, &initrd_phys_start, &initrd_phys_end) != 0) {
+       kernel_panic("initrd: missing or invalid module", 0);
+   }
 
    /* Inicialização dos gerenciadores de memória física (PMM), virtual (VMM) e Heap (kmalloc) */
    pmm_init_from_multiboot(mb_info_addr, (uintptr_t)&_kernel_start, (uintptr_t)&_kernel_end);
@@ -340,7 +336,7 @@ void kernel_main(uint32_t mb_info_addr) {
    kmalloc_init();
 
    /* Carregamento do RAMFS a partir do módulo da initrd na memória física */
-   if (initrd_phys_end > initrd_phys_start) {
+   {
        uint32_t initrd_size =
            (uint32_t)(initrd_phys_end - initrd_phys_start);
        uint8_t *initrd_copy =
@@ -357,12 +353,12 @@ void kernel_main(uint32_t mb_info_addr) {
            kernel_panic("failed to copy initrd module", 0);
        }
 
-       init_ramfs(
+       const char *error = init_ramfs(
            (uintptr_t)initrd_copy,
            (uintptr_t)initrd_copy + initrd_size
        );
-   } else {
-       init_ramfs(0, 0);
+       if (error) kernel_panic(error, 0);
+       klog_info("initrd: compatible version=" CZK_INITRD_VERSION " arch=" CZK_ARCH);
    }
 
    /* Montagem do sistema de arquivos de dispositivos virtuais (/dev) */

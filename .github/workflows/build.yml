@@ -76,10 +76,15 @@ jobs:
         timeout-minutes: 5
         run: make test-mm-qemu
 
+      - name: Verify initrd compatibility and rejected boots (D09)
+        id: initrd_qemu
+        timeout-minutes: 5
+        run: make test-initrd-qemu
+
       - name: Show serial output on QEMU failure
-        if: failure() && steps.mm_qemu.outcome == 'failure'
+        if: failure() && (steps.mm_qemu.outcome == 'failure' || steps.initrd_qemu.outcome == 'failure')
         run: |
-          for log in build/mm-qemu/{normal,overflow,bootoverflow}.log; do
+          for log in build/{mm,initrd}-qemu/*.log; do
             test -f "$log" || continue
             echo "Last 50 lines of $log:"
             tail -n 50 "$log" | cat -v | sed 's/^/guest: /'
