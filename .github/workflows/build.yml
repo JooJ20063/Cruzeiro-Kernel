@@ -4,11 +4,17 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Cache APT packages
         uses: actions/cache@v4
@@ -29,6 +35,9 @@ jobs:
             grub-pc-bin \
             xorriso \
             mtools \
+            python3 \
+            qemu-system-x86 \
+            seabios \
             ripgrep
 
       - name: Sanity checks
@@ -54,5 +63,24 @@ jobs:
         run: |
           grub-file --is-x86-multiboot2 czk_x86.bin
 
-      - name: Build bootable ISO
-        run: make iso
+      - name: Host memory tests
+        run: make -C tests/mm test
+
+      - name: Host memory tests (ASan and UBSan)
+        env:
+          UBSAN_OPTIONS: halt_on_error=1
+        run: make -C tests/mm sanitize
+
+      - name: Build ISO and run x86 memory regression (QEMU TCG)
+        id: mm_qemu
+        timeout-minutes: 5
+        run: make test-mm-qemu
+
+      - name: Show serial output on QEMU failure
+        if: failure() && steps.mm_qemu.outcome == 'failure'
+        run: |
+          for log in build/mm-qemu/{normal,overflow,bootoverflow}.log; do
+            test -f "$log" || continue
+            echo "Last 50 lines of $log:"
+            tail -n 50 "$log" | cat -v | sed 's/^/guest: /'
+          done

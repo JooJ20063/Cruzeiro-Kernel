@@ -277,3 +277,21 @@ The fast serial workload exposed a parentage bug: executing a command
 during IRQ4 could make the second address-space probe (PID 2) the
 parent of ring3test. Deferring command dispatch to idle keeps process
 ownership and memory cleanup independent of input timing.
+
+## M5.3: memory checks in freestanding-build
+
+On push and pull_request, the existing x86 build job now runs these
+commands after the freestanding and Multiboot2 checks:
+
+```sh
+make -C tests/mm test
+UBSAN_OPTIONS=halt_on_error=1 make -C tests/mm sanitize
+make test-mm-qemu
+```
+
+The last target builds the ISO once and runs the two-cycle regression
+and both fatal boots using software emulation. It has a five-minute CI
+limit. A missing marker, timeout, or failed check fails the job. On a
+QEMU failure, inspect the log tails in the next step; reproduce locally
+to get complete serial logs. Host sanitizers instrument the host tests,
+not the freestanding kernel. No KVM or interactive terminal is required.
