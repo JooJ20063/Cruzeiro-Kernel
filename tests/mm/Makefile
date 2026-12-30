@@ -28,7 +28,7 @@ HEADERS := $(ROOT)/arch/x86/include/arch/mm_layout.h \
 
 TARGET := $(BUILD)/test_pmm
 SAN_TARGET := $(BUILD)/test_pmm_sanitize
-HEAP_SRC := $(ROOT)/kernel/mm/kmalloc.c
+HEAP_SRC := $(ROOT)/kernel/mm/kmalloc.c $(ROOT)/kernel/fs/vfs.c $(ROOT)/kernel/fs/ramfs.c
 HEAP_TEST := test_heap.c
 HEAP_HEADERS := $(ROOT)/arch/x86/include/arch/mm_layout.h \
                 $(ROOT)/include/kernel/kmalloc.h \
@@ -36,7 +36,10 @@ HEAP_HEADERS := $(ROOT)/arch/x86/include/arch/mm_layout.h \
                 $(ROOT)/include/kernel/pmm.h \
                 $(ROOT)/include/kernel/irq_guard.h \
                 $(ROOT)/include/kernel/assert.h \
-                $(ROOT)/include/kernel/panic.h
+                $(ROOT)/include/kernel/panic.h \
+                $(ROOT)/include/kernel/mm_account.h \
+                $(ROOT)/include/kernel/ramfs.h \
+                $(ROOT)/include/kernel/vfs.h
 HEAP_TARGET := $(BUILD)/test_heap
 HEAP_SAN_TARGET := $(BUILD)/test_heap_sanitize
 ACCOUNT_TARGET := $(BUILD)/test_account

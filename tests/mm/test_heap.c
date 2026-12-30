@@ -15,6 +15,8 @@
 #include <kernel/irq_guard.h>
 #include <kernel/panic.h>
 #include <kernel/klog.h>
+#include <kernel/ramfs.h>
+#include <kernel/mm_account.h>
 
 #define TEST_HEAP_START 0x00C00000U
 #define TEST_HEAP_END   0x01000000U
@@ -298,6 +300,34 @@ static void test_nested_irq_state(void)
     irq_enabled = 1U;
 }
 
+/* Exercise the real RAMFS/VFS against the real heap. The persistent test
+ * file must be counted as live until explicit removal, not silently forgiven
+ * as an allocator leak. Repeat with the original baseline. */
+static void test_ring3_fixture_accounting(void)
+{
+    const uint8_t payload[] = "CZK userspace file I/O works\n";
+    init_ramfs(0U, 0U);
+    mm_account_t base = { free_frames, kmalloc_bytes_mapped(), kmalloc_bytes_used() };
+    CHECK(vfs_resolve("/ring3.txt") == NULL);
+    for (unsigned i = 0U; i < 3U; ++i) {
+        fs_node_t *node = vfs_create("/ring3.txt", FS_FILE | FS_WRITABLE);
+        CHECK(node != NULL);
+        CHECK(write_fs(node, 0U, sizeof(payload)-1U, payload) == sizeof(payload)-1U);
+        uint8_t readback[sizeof(payload)-1U];
+        CHECK(read_fs(node, 0U, sizeof(readback), readback) == sizeof(readback));
+        CHECK(memcmp(readback, payload, sizeof(readback)) == 0);
+        mm_account_t live = { free_frames, kmalloc_bytes_mapped(), kmalloc_bytes_used() };
+        CHECK(mm_account_compare(base, live, TEST_PAGE) == MM_ACCOUNT_HEAP_DELTA);
+        CHECK(vfs_create("/ring3.txt", FS_FILE | FS_WRITABLE) == node);
+        CHECK(kmalloc_bytes_used() == live.used_bytes);
+        CHECK(vfs_remove("/ring3.txt") == 0);
+        CHECK(vfs_resolve("/ring3.txt") == NULL);
+        mm_account_t after = { free_frames, kmalloc_bytes_mapped(), kmalloc_bytes_used() };
+        CHECK(mm_account_compare(base, after, TEST_PAGE) == MM_ACCOUNT_OK);
+        CHECK(kheap_check());
+    }
+}
+
 static void run(const char *name, void (*test)(void))
 {
     reset_fixture();
@@ -330,6 +360,7 @@ int main(void)
     RUN(test_limits);
     RUN(test_shrink_coalesce);
     RUN(test_nested_irq_state);
+    RUN(test_ring3_fixture_accounting);
 
     CHECK(munmap(p, TEST_CAPACITY) == 0);
     printf("HEAP TEST SUMMARY: Passed=%u Failed=0 Assertions=%u\n",

@@ -198,7 +198,7 @@ not proof against every leak or compensating ownership error.
    `elfoom`; `mmaccount end` => `FRAMES HEAP USED OK`.
 3. Run `ring3as`, `ring3test`, `elfrun /bin/execprobe`,
    `elfrun /bin/stackprobe`; collect all five zombies with
-   `waittest`. Check `ps`, `vmm`, `mmaccount end`, `kheapcheck`.
+   `waittest`. Check `ps`, `vmm`, run `ring3clean`, then `mmaccount end`, `kheapcheck`.
    Repeat the workload without resetting the accounting baseline.
    Any unexpected frame or used-byte delta requires investigation.
 4. Separate boots for destructive tests: `pfault overflow` and
@@ -210,3 +210,26 @@ not proof against every leak or compensating ownership error.
    its guard, then the fatal halt (no return to shell). Reboot between
    tests. Existing `pfault stack` and `pfault bootstack` still
    trigger ordinary #PF from a healthy stack.
+
+### M5.1 follow-up: persistent RAMFS test fixture
+
+The QEMU log for 2055785 showed that after reaping five tasks the
+PMM differential (-2 frames) matched retained heap growth (+8192 B)
+but heap used remained +464 B. Both real overflow tests entered
+the independent TSS and halted successfully. The Ring 3 file I/O
+test creates /ring3.txt: the x86 RAMFS entry is 200 bytes (208 B
+after allocator alignment) and its initial data buffer is 256 B,
+matching the observed 464 B. The file persists intentionally after
+its process closes it, so process reaping must not delete it.
+
+Run `ring3clean` after all child tasks are collected. It removes
+only the fixture created by the current monitor's Ring 3 test,
+requires idle/no private spaces, checks no idle descriptor refers
+to the file, and checks the exact expected contents. A preexisting
+file prevents test launch; an unexpected file is never deleted.
+`mmaccount` remains strict and retains the original baseline.
+Three repetitions of actual RAMFS create/write/read/remove using
+the production heap and simulated PMM/VMM are covered by the host
+suite. QEMU should report `ring3clean: FIXTURE RELEASE OK bytes=464`
+and `mmaccount: FRAMES HEAP USED OK` after cleanup; repeat without
+resetting the baseline to detect accumulated losses.

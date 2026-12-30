@@ -63,6 +63,7 @@ void shell_cmd_waittest(void);
 /* Testes especificos da arquitetura x86 (Ring 3). */
 #ifndef __x86_64__
 void shell_cmd_ring3test(void);
+void shell_cmd_ring3clean(void);
 void shell_cmd_ring3fault(void);
 void shell_cmd_ring3prot(void);
 void shell_cmd_ring3ud(void);

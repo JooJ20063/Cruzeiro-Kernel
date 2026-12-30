@@ -780,3 +780,4 @@ drivers
 ```
 
 User-facing commands will eventually move into the Cruzeiro OS userspace instead of being implemented inside the kernel.
+- `ring3clean`: after collecting all child tasks, remove only the verified file I/O fixture created by `ring3test`. Does not remove preexisting or changed files. Run before the final `mmaccount end` comparison.
