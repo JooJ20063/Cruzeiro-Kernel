@@ -222,3 +222,6 @@ int elf32_exec_current(
 
 /* Converte um código de status de erro elf32_status_t para uma string legível */
 const char *elf32_status_string(int status);
+
+/* Idle-only PMM/heap exhaustion diagnostic for the RAMFS hello fixture. */
+int elf32_test_oom(fs_node_t *node);

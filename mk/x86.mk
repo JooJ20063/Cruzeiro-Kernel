@@ -44,6 +44,7 @@ C_SRCS := \
 	kernel/debug/shell_cmd_tty.c \
 	kernel/debug/shell_cmd_ring3.c \
 	kernel/debug/shell_cmd_tasks.c \
+	kernel/debug/mm_pressure.c \
 	kernel/debug/shell_cmd_memory.c \
 	kernel/debug/shell_cmd_elf.c \
 	kernel/debug/shell_cmd_fs.c \

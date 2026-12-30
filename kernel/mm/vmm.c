@@ -1,6 +1,7 @@
 #include <kernel/vmm.h>
 #include <kernel/pmm.h>
 #include <kernel/assert.h>
+#include <kernel/mm_test.h>
 
 /* Tamanho de página padrão x86 (4KB) e total de entradas por Page Directory/Table */
 #define PAGE_SIZE              0x1000U
@@ -2120,40 +2121,6 @@ cleanup:
     return status;
 }
 
-/*
- * Exhaust actual PMM capacity without heap or a giant stack array.
- * Free ordinary frames hold a temporary singly-linked list in their first
- * word. Ascending allocation avoids repeatedly scanning the exhausted prefix.
- * Only the idle diagnostic may do this, with interrupts masked.
- */
-static uint32_t vmm_clone_test_hold_frames(void)
-{
-    uint32_t head = 0U;
-    uint32_t next_min = PAGE_SIZE;
-    uint32_t frame;
-    while ((frame = pmm_alloc_frame_above(next_min)) != 0U) {
-        KASSERT(frame >= next_min);
-        int result = vmm_copy_to_phys(frame, &head, sizeof(head));
-        KASSERT(result == 0);
-        head = frame;
-        next_min = frame + PAGE_SIZE;
-    }
-    KASSERT(pmm_free_frame_count() == 0U);
-    return head;
-}
-
-static void vmm_clone_test_release_frames(uint32_t head)
-{
-    while (head != 0U) {
-        uint32_t next = 0U;
-        int result = vmm_copy_from_phys(&next, head, sizeof(next));
-        KASSERT(result == 0);
-        KASSERT(next == 0U || next < head);
-        pmm_free_frame(head);
-        head = next;
-    }
-}
-
 int vmm_test_clone(void)
 {
     const uint32_t irq = vmm_irq_save_disable();
@@ -2217,7 +2184,7 @@ int vmm_test_clone(void)
         reserve[i] = pmm_alloc_table_frame();
         if (reserve[i] == 0U) goto cleanup;
     }
-    held = vmm_clone_test_hold_frames();
+    held = mm_test_hold_free_frames();
 
     /* No journal frame available. */
     result = vmm_clone_user_range(target, va, end, VMM_PAGE_RW);
@@ -2244,7 +2211,7 @@ int vmm_test_clone(void)
     }
     KASSERT(vmm_translate_address_space(target, other_va) == owned_other);
     KASSERT(pmm_is_user_frame(owned_other));
-    vmm_clone_test_release_frames(held);
+    mm_test_release_held_frames(held);
     held = 0U;
     KASSERT(pmm_free_frame_count() == before);
 
@@ -2275,7 +2242,7 @@ int vmm_test_clone(void)
     status = 0;
 
 cleanup:
-    if (held != 0U) vmm_clone_test_release_frames(held);
+    if (held != 0U) mm_test_release_held_frames(held);
     for (uint32_t i = 0U; i < 2U; ++i) {
         if (reserve[i] != 0U) pmm_free_table_frame(reserve[i]);
     }

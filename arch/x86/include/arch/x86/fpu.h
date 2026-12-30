@@ -31,7 +31,8 @@ void fpu_clear_ts(void);
 void fpu_handle_nm(void);
 
 /* Gerenciamento do ciclo de vida da área de salvamento do contexto da FPU por tarefa */
-void fpu_init_task(task_t *task);
+/* Returns zero only when the context buffer is available. */
+int fpu_init_task(task_t *task);
 void fpu_reset_task(task_t *task);
 void fpu_free_task(task_t *task);
 

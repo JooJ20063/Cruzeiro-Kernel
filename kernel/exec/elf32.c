@@ -2,6 +2,10 @@
 #include <kernel/pmm.h>
 #include <kernel/vmm.h>
 #include <kernel/task.h>
+#include <kernel/assert.h>
+#include <kernel/irq_guard.h>
+#include <kernel/kmalloc.h>
+#include <kernel/mm_test.h>
 
 #define ELF32_ADDR_MAX 0xFFFFFFFFU
 #define ELF32_USER_STACK_PAGES 4U
@@ -203,13 +207,11 @@ static int elf32_map_load_segment_pages(
                 return ELF32_ERR_SEGMENT_ZERO;
             }
 
-            if (vmm_map_user_page(
-                    cr3,
-                    addr,
-                    frame,
-                    map_flags) != 0) {
+            int mapped = vmm_map_user_page(cr3, addr, frame, map_flags);
+            if (mapped != 0) {
                 pmm_free_frame(frame);
-                return ELF32_ERR_MAP_FAILED;
+                /* The private CR3 is registered; -1 here is table-frame OOM. */
+                return mapped == -1 ? ELF32_ERR_NO_MEMORY : ELF32_ERR_MAP_FAILED;
             }
 
             if (mapped_page_count != 0) {
@@ -903,13 +905,10 @@ static int elf32_map_user_stack(
             return ELF32_ERR_SEGMENT_ZERO;
         }
 
-        if (vmm_map_user_page(
-                cr3,
-                addr,
-                frame,
-                VMM_PAGE_RW) != 0) {
+        int mapped = vmm_map_user_page(cr3, addr, frame, VMM_PAGE_RW);
+        if (mapped != 0) {
             pmm_free_frame(frame);
-            return ELF32_ERR_STACK_MAP;
+            return mapped == -1 ? ELF32_ERR_NO_MEMORY : ELF32_ERR_STACK_MAP;
         }
     }
 
@@ -1281,4 +1280,116 @@ const char *elf32_status_string(int status) {
         default:
             return "unknown ELF error";
     }
+}
+
+/*
+ * Idle-only diagnostic for the small, RAM-backed /bin/hello fixture.
+ * First measure the actual image and initial stack allocation costs. Then
+ * sweep real PMM budgets from zero through the entire spawn preparation.
+ * Heap pressure at the last budget ensures scheduler creation fails too.
+ * Every failed public operation must preserve its output and all ownership.
+ */
+#define ELF32_OOM_TEST_MAX_FRAMES 128U
+
+int elf32_test_oom(fs_node_t *node)
+{
+    const uintptr_t irq = irq_guard_enter();
+    if (node == 0 || !vmm_is_enabled() || !vmm_temp_window_is_ready() ||
+        vmm_current_cr3() != vmm_kernel_cr3() ||
+        vmm_address_space_count() != 0U ||
+        sched_task_count() != 1U || sched_current_pid() != 0U) {
+        irq_guard_leave(irq);
+        return -1;
+    }
+
+    const uint32_t initial = pmm_free_frame_count();
+    const uint32_t heap_used = kmalloc_bytes_used();
+    const uint32_t heap_mapped = kmalloc_bytes_mapped();
+    uint32_t reserve[ELF32_OOM_TEST_MAX_FRAMES];
+    uint32_t reserved = 0U, granted = 0U, held = 0U;
+    void *held_heap = 0;
+    elf32_loaded_image_t image = {0};
+    const char *argv[1] = {node->name};
+    uintptr_t sp = 0U;
+    int status = -1;
+
+    int result = elf32_load_image(node, &image);
+    if (result != ELF32_OK) goto cleanup;
+    KASSERT(pmm_free_frame_count() < initial);
+    const uint32_t image_cost = initial - pmm_free_frame_count();
+    result = elf32_build_initial_stack(image.cr3, argv, 1U, 0, 0U, &sp);
+    if (result != ELF32_OK) goto cleanup;
+    KASSERT(sp != 0U && pmm_free_frame_count() < initial - image_cost);
+    const uint32_t spawn_cost = initial - pmm_free_frame_count();
+    elf32_unload_image(&image);
+    KASSERT(pmm_free_frame_count() == initial);
+    KASSERT(vmm_address_space_count() == 0U);
+    if (spawn_cost > ELF32_OOM_TEST_MAX_FRAMES) goto cleanup;
+
+    /* All granted frames must be usable as either data or page tables. */
+    while (reserved < spawn_cost) {
+        uint32_t frame = pmm_alloc_table_frame();
+        if (frame == 0U) goto cleanup;
+        reserve[reserved++] = frame;
+    }
+    held = mm_test_hold_free_frames();
+    held_heap = mm_test_hold_free_heap();
+    const uint32_t pressured_heap = kmalloc_bytes_used();
+    KASSERT(kmalloc_bytes_mapped() == heap_mapped);
+
+    for (uint32_t budget = 0U; budget <= spawn_cost; ++budget) {
+        if (budget != 0U) {
+            pmm_free_table_frame(reserve[granted++]);
+        }
+        KASSERT(pmm_free_frame_count() == budget);
+
+        if (budget <= image_cost) {
+            result = elf32_load_image(node, &image);
+            if (budget == image_cost) {
+                KASSERT(result == ELF32_OK);
+                KASSERT(image.cr3 != 0U);
+                KASSERT(pmm_free_frame_count() == 0U);
+                elf32_unload_image(&image);
+            } else {
+                KASSERT(result == ELF32_ERR_NO_MEMORY);
+                KASSERT(image.cr3 == 0U && image.entry == 0U &&
+                    image.mapped_page_count == 0U && image.load_segment_count == 0U);
+            }
+            KASSERT(vmm_address_space_count() == 0U);
+            KASSERT(pmm_free_frame_count() == budget);
+        }
+
+        uint32_t pid = 0xFFFFFFFFU;
+        result = elf32_spawn(node, &pid);
+        if (budget == spawn_cost) {
+            /* Image + stack consumed every frame, and no free heap block
+             * remains: the scheduler must not publish a partial task. */
+            KASSERT(result == ELF32_ERR_TASK_CREATE);
+        } else {
+            KASSERT(result == ELF32_ERR_NO_MEMORY);
+        }
+        KASSERT(pid == 0xFFFFFFFFU);
+        KASSERT(pmm_free_frame_count() == budget);
+        KASSERT(vmm_address_space_count() == 0U);
+        KASSERT(sched_task_count() == 1U);
+        KASSERT(kmalloc_bytes_used() == pressured_heap);
+        KASSERT(kmalloc_bytes_mapped() == heap_mapped);
+        KASSERT(kheap_check());
+    }
+    status = 0;
+
+cleanup:
+    elf32_unload_image(&image);
+    mm_test_release_held_heap(held_heap);
+    if (held != 0U) mm_test_release_held_frames(held);
+    while (granted < reserved) pmm_free_table_frame(reserve[granted++]);
+    KASSERT(vmm_address_space_count() == 0U);
+    KASSERT(vmm_current_cr3() == vmm_kernel_cr3());
+    KASSERT(sched_task_count() == 1U);
+    KASSERT(pmm_free_frame_count() == initial);
+    KASSERT(kmalloc_bytes_used() == heap_used);
+    KASSERT(kmalloc_bytes_mapped() == heap_mapped);
+    KASSERT(kheap_check());
+    irq_guard_leave(irq);
+    return status;
 }

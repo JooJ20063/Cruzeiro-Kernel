@@ -46,7 +46,7 @@ process_t *process_create(
         return 0;
     }
 
-    process->pid = next_pid++;
+    process->pid = 0U;
     process->parent_pid = parent_pid;
     process->name = name;
     process->exit_code = 0;
@@ -60,11 +60,13 @@ process_t *process_create(
 
         if (tty == 0 ||
             fd_table_bind_stdio(&process->fds, tty) != 0) {
+            fd_table_close_all(&process->fds);
             kfree(process);
             return 0;
         }
     }
 
+    process->pid = next_pid++;
     return process;
 }
 

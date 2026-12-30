@@ -3,6 +3,7 @@
 #include <kernel/kmalloc.h>
 #include <kernel/vga.h>
 #include <kernel/vmm.h>
+#include <kernel/assert.h>
 #include <kernel/tty.h>
 #include <kernel/ring0_shell.h>
 #include <arch/x86/irq.h>
@@ -450,7 +451,9 @@ static task_t *find_task_by_pid(uint32_t pid) {
 
 /* Coleta e destrói o primeiro processo filho no estado ZOMBIE pertencente ao processo atual */
 int32_t task_wait_child(int32_t *status) {
+    const uint32_t irq = irq_save_disable();
     if (current == 0 || task_list == 0) {
+        irq_restore(irq);
         return -1;
     }
 
@@ -478,9 +481,7 @@ int32_t task_wait_child(int32_t *status) {
             last_exit_pid = pid;
             last_exit_code = code;
 
-            if (t->fpu_storage != 0) {
-                kfree(t->fpu_storage);
-            }
+            fpu_free_task(t);
 
             if (t->kernel_stack != 0) {
                 kfree(t->kernel_stack);
@@ -493,6 +494,7 @@ int32_t task_wait_child(int32_t *status) {
                 task_count--;
             }
 
+            irq_restore(irq);
             return (int32_t)pid;
         }
 
@@ -501,6 +503,7 @@ int32_t task_wait_child(int32_t *status) {
 
     } while (t != task_list);
 
+    irq_restore(irq);
     return -1;
 }
 
@@ -534,9 +537,7 @@ static void reap_zombies(void) {
             last_exit_code =
                 (dead->process != 0) ? dead->process->exit_code : 0;
 
-            if (dead->fpu_storage != 0) {
-                kfree(dead->fpu_storage);
-            }
+            fpu_free_task(dead);
 
             if (dead->kernel_stack != 0) {
                 kfree(dead->kernel_stack);
@@ -644,62 +645,55 @@ uint32_t sched_current_ppid(void){
     return current->process->parent_pid;
 }
 
-/* Cria uma nova tarefa executada exclusivamente em modo Kernel (Ring 0) */
-int sched_create_kernel_task(const char *name, void (*entry)(void)) {
-    task_t *task;
-    uint8_t *stack;
-    registers_t *frame;
-    process_t *process;
-    uint32_t parent_pid;
-    uintptr_t top;
-
-    if (entry == 0) {
-        return -1;
-    }
-
-    task = (task_t *)kmalloc(sizeof(task_t));
-    if (task == 0) {
-        return -2;
-    }
-
-    stack = (uint8_t *)kmalloc(KERNEL_STACK_SIZE);
-    if (stack == 0) {
-        kfree(task);
-        return -3;
-    }
-
-    parent_pid =
-        (current != 0 && current->process != 0)
-            ? current->process->pid
-            : 0U;
-
-    process = process_create(
-        name,
-        parent_pid,
-        vmm_kernel_cr3()
-    );
-    if (process == 0) {
-        kfree(stack);
-        kfree(task);
-        return -4;
-    }
+/*
+ * Construct a task privately. All fallible allocations (including the FPU
+ * context) precede process ownership transfer and scheduler publication.
+ * The supplied CR3 remains the caller's responsibility on every failure.
+ */
+static int sched_create_task(
+    const char *name, uintptr_t entry, uintptr_t user_stack_top,
+    uint32_t cr3, uint8_t user)
+{
+    const uint32_t irq = irq_save_disable();
+    const uint32_t before = task_count;
+    const uint32_t heap_before = kmalloc_bytes_used();
+    int error = -2;
+    task_t *task = (task_t *)kmalloc(sizeof(task_t));
+    if (task == 0) goto failed;
 
     mem_zero(task, sizeof(task_t));
+    error = -3;
+    uint8_t *stack = (uint8_t *)kmalloc(KERNEL_STACK_SIZE);
+    if (stack == 0) goto free_task;
+
+    error = -5;
+    if (fpu_init_task(task) != 0) goto free_stack;
+
+    uint32_t parent_pid =
+        (current != 0 && current->process != 0)
+            ? current->process->pid : 0U;
+
+    /* Last fallible operation. process_create does not consume CR3 on failure. */
+    error = -4;
+    process_t *process = process_create(name, parent_pid, cr3);
+    if (process == 0) goto free_fpu;
+
     mem_zero(stack, KERNEL_STACK_SIZE);
-
-    top = (uintptr_t)stack + KERNEL_STACK_SIZE;
-    top -= sizeof(registers_t);
-
-    frame = (registers_t *)top;
+    registers_t *frame =
+        (registers_t *)((uintptr_t)stack + KERNEL_STACK_SIZE - sizeof(registers_t));
     mem_zero(frame, sizeof(registers_t));
-
-    frame->gs = KERNEL_DS;
-    frame->fs = KERNEL_DS;
-    frame->es = KERNEL_DS;
-    frame->ds = KERNEL_DS;
-    frame->eip = (uint32_t)(uintptr_t)entry;
-    frame->cs = KERNEL_CS;
+    const uint32_t ds = user ? USER_DS : KERNEL_DS;
+    frame->gs = ds;
+    frame->fs = ds;
+    frame->es = ds;
+    frame->ds = ds;
+    frame->eip = (uint32_t)entry;
+    frame->cs = user ? USER_CS : KERNEL_CS;
     frame->eflags = EFLAGS_IF;
+    if (user) {
+        frame->useresp = (uint32_t)user_stack_top;
+        frame->ss = USER_DS;
+    }
 
     task->tid = next_tid++;
     task->process = process;
@@ -708,86 +702,41 @@ int sched_create_kernel_task(const char *name, void (*entry)(void)) {
     task->kernel_stack = stack;
     task->kernel_stack_size = KERNEL_STACK_SIZE;
 
+    KASSERT(task->fpu_storage != 0 && task->fpu_area != 0);
+    KASSERT(((uintptr_t)task->fpu_area & (FPU_SAVE_AREA_ALIGN - 1U)) == 0U);
+    KASSERT(task_count == before);
+    const int pid = (int)process->pid;
     add_task(task);
-    fpu_init_task(task);
+    KASSERT(task_count == before + 1U);
+    irq_restore(irq);
+    return pid;
 
-    return (int)process->pid;
+free_fpu:
+    fpu_free_task(task);
+free_stack:
+    kfree(stack);
+free_task:
+    kfree(task);
+failed:
+    KASSERT(task_count == before);
+    KASSERT(kmalloc_bytes_used() == heap_before);
+    KASSERT(kheap_check());
+    irq_restore(irq);
+    return error;
 }
 
-/* Cria uma nova tarefa executada em modo Usuário (Ring 3) dentro de um espaço de endereçamento (CR3) específico */
+int sched_create_kernel_task(const char *name, void (*entry)(void))
+{
+    if (entry == 0) return -1;
+    return sched_create_task(name, (uintptr_t)entry, 0U, vmm_kernel_cr3(), 0U);
+}
+
 int sched_create_user_task_in_address_space(
-    const char *name,
-    uintptr_t entry,
-    uintptr_t user_stack_top,
-    uint32_t cr3
-) {
-    task_t *task;
-    uint8_t *stack;
-    registers_t *frame;
-    process_t *process;
-    uint32_t parent_pid;
-    uintptr_t top;
-
-    if (entry == 0U ||
-        user_stack_top == 0U ||
-        cr3 == 0U ||
-        cr3 == vmm_kernel_cr3()) {
-        return -1;
-    }
-
-    task = (task_t *)kmalloc(sizeof(task_t));
-    if (task == 0) {
-        return -2;
-    }
-
-    stack = (uint8_t *)kmalloc(KERNEL_STACK_SIZE);
-    if (stack == 0) {
-        kfree(task);
-        return -3;
-    }
-
-    parent_pid =
-        (current != 0 && current->process != 0)
-            ? current->process->pid
-            : 0U;
-
-    process = process_create(name, parent_pid, cr3);
-    if (process == 0) {
-        kfree(stack);
-        kfree(task);
-        return -4;
-    }
-
-    mem_zero(task, sizeof(task_t));
-    mem_zero(stack, KERNEL_STACK_SIZE);
-
-    top = (uintptr_t)stack + KERNEL_STACK_SIZE;
-    top -= sizeof(registers_t);
-
-    frame = (registers_t *)top;
-    mem_zero(frame, sizeof(registers_t));
-
-    frame->gs = USER_DS;
-    frame->fs = USER_DS;
-    frame->es = USER_DS;
-    frame->ds = USER_DS;
-    frame->eip = (uint32_t)entry;
-    frame->cs = USER_CS;
-    frame->eflags = EFLAGS_IF;
-    frame->useresp = (uint32_t)user_stack_top;
-    frame->ss = USER_DS;
-
-    task->tid = next_tid++;
-    task->process = process;
-    task->state = TASK_READY;
-    task->context = frame;
-    task->kernel_stack = stack;
-    task->kernel_stack_size = KERNEL_STACK_SIZE;
-
-    add_task(task);
-    fpu_init_task(task);
-
-    return (int)process->pid;
+    const char *name, uintptr_t entry, uintptr_t user_stack_top, uint32_t cr3)
+{
+    if (entry == 0U || user_stack_top == 0U ||
+        cr3 == 0U || cr3 == vmm_kernel_cr3()) return -1;
+    return sched_create_task(name, entry, user_stack_top, cr3, 1U);
 }
 
 /* Executa um novo binário no processo atual (execve), substituindo a imagem de memória e os registradores */

@@ -260,3 +260,14 @@ void shell_cmd_elfrun(const char *path) {
     tty1_flush_input();
     tty1_set_foreground_pid(pid);
 }
+
+void shell_cmd_elfoom(void)
+{
+    fs_node_t *node = vfs_resolve("/bin/hello");
+    int result = elf32_test_oom(node);
+    if (result == 0) {
+        vga_puts("elfoom: IMAGE STACK TASK OOM ROLLBACK OK\n");
+    } else {
+        vga_puts("elfoom: skipped (test state or insufficient resources)\n");
+    }
+}
