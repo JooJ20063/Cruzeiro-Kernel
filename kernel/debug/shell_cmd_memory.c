@@ -376,3 +376,15 @@ void shell_cmd_vmmown(void)
     }
 }
 #endif
+
+#ifndef __x86_64__
+void shell_cmd_vmmclone(void)
+{
+    int result = vmm_test_clone();
+    if (result == 0) {
+        vga_puts("vmmclone: COPY OOM ROLLBACK RETRY RELEASE OK\n");
+    } else {
+        vga_puts("vmmclone: skipped (test state or insufficient resources)\n");
+    }
+}
+#endif

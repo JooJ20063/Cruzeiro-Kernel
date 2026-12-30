@@ -66,7 +66,8 @@ int vmm_copy_phys(
 int vmm_zero_phys(uintptr_t phys_addr, uint32_t len);
 
 /* Clone a linked, user-accessible kernel template into an inactive new CR3.
- * On failure, destroy the unfinished address space. Not a fork/COW API. */
+ * Atomic for the entire range: failure preserves destination mappings and
+ * frees all new resources. Not a fork/COW API. */
 int vmm_clone_user_range(
     uint32_t cr3,
     uintptr_t start,
@@ -117,3 +118,6 @@ int vmm_test_lifecycle(void);
 
 /* Diagnostico Ring 0: propriedade exclusiva e rollback de claim. */
 int vmm_test_ownership(void);
+
+/* Diagnostico Ring 0: clonagem atomica e rollback por OOM real. */
+int vmm_test_clone(void);

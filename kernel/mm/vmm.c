@@ -1104,7 +1104,6 @@ int vmm_zero_phys(uintptr_t phys_addr, uint32_t len) {
     return 0;
 }
 
-/* Clona uma faixa de memória de espaço de usuário de um processo pai para um novo espaço (fork) */
 /*
  * Claim the caller's exclusive ordinary frame before exposing it in a
  * private userspace PTE. Any map failure cancels the claim, leaving data
@@ -1130,11 +1129,49 @@ static int vmm_map_owned_user_frame(
 }
 
 /*
- * Legacy linked Ring-3 range clone: source must be explicitly user-accessible
- * in the kernel and destination must still contain its borrowed supervisor
- * mapping. Never replace an already-owned private mapping. On allocation
- * failure the caller must destroy the unfinished new address space, as the
- * linked-task loader already does.
+ * A frame-backed journal avoids heap recursion and a large kernel stack.
+ * Each block records contiguous virtual pages; blocks may be published in
+ * reverse order because the destination CR3 is inactive.
+ */
+#define VMM_CLONE_BLOCK_FRAMES (PAGE_ENTRIES - 3U)
+typedef struct vmm_clone_block {
+    uint32_t next;
+    uint32_t start;
+    uint32_t count;
+    uint32_t frames[VMM_CLONE_BLOCK_FRAMES];
+} vmm_clone_block_t;
+
+_Static_assert(sizeof(vmm_clone_block_t) == PAGE_SIZE,
+    "Clone journal must fit exactly one table frame");
+
+/* Release journal metadata and, on abort, every unpublished private frame. */
+static void vmm_clone_release(uint32_t head, uint8_t abort)
+{
+    while (head != 0U) {
+        KASSERT(pmm_is_table_frame(head));
+        vmm_clone_block_t *block = (vmm_clone_block_t *)(uintptr_t)head;
+        KASSERT(block->count <= VMM_CLONE_BLOCK_FRAMES);
+        uint32_t next = block->next;
+        if (abort) {
+            for (uint32_t i = 0U; i < block->count; ++i) {
+                uint32_t frame = block->frames[i];
+                KASSERT(pmm_is_user_frame(frame));
+                /* No PTE has ever exposed this claim. */
+                pmm_free_user_frame(frame);
+                KASSERT(!pmm_is_user_frame(frame));
+            }
+        }
+        pmm_free_table_frame(head);
+        KASSERT(!pmm_is_table_frame(head));
+        head = next;
+    }
+}
+
+/*
+ * Legacy linked Ring-3 template clone, not fork/COW. The source must be
+ * explicitly user-accessible and the inactive destination must still hold
+ * the borrowed supervisor mappings. Prepare all private frames and claims
+ * before changing any destination PDE/PTE.
  */
 int vmm_clone_user_range(
     uint32_t cr3, uintptr_t start, uintptr_t end, uint32_t flags)
@@ -1153,43 +1190,112 @@ int vmm_clone_user_range(
                                ~(uintptr_t)(PAGE_SIZE - 1U);
     uint32_t *directory = vmm_directory_from_cr3(target);
 
-    /* Validate the whole range before allocating any private pages. */
+    /* Validate the whole range before acquiring any resources. */
     for (uintptr_t addr = page_start; addr < page_end; addr += PAGE_SIZE) {
-        uint32_t src_flags = 0U, dst_flags = 0U;
+        uint32_t src_flags = 0U;
+        const uint32_t dir_idx = vmm_dir_index(addr);
+        uint32_t *table = vmm_get_table_from_directory(directory, dir_idx);
         uintptr_t source = vmm_translate_in_directory(page_directory, addr);
         if (source == 0U ||
             vmm_get_page_flags_in_directory(page_directory, addr, &src_flags) != 0 ||
             (src_flags & VMM_PAGE_USER) == 0U ||
             ((flags & VMM_PAGE_RW) != 0U && (src_flags & VMM_PAGE_RW) == 0U) ||
-            vmm_translate_in_directory(directory, addr) != source ||
-            vmm_get_page_flags_in_directory(directory, addr, &dst_flags) != 0 ||
-            (dst_flags & VMM_PAGE_USER) != 0U) {
+            table == 0 ||
+            ((flags & VMM_PAGE_RW) != 0U && (directory[dir_idx] & VMM_PAGE_RW) == 0U) ||
+            (table[vmm_table_index(addr)] & (VMM_PAGE_PRESENT | VMM_PAGE_USER)) !=
+                VMM_PAGE_PRESENT ||
+            vmm_translate_in_directory(directory, addr) != source) {
             vmm_irq_restore(irq);
             return -3;
         }
+        KASSERT(pmm_is_table_frame(directory[dir_idx] & PAGE_FRAME_MASK));
     }
 
+    const uint32_t before = pmm_free_frame_count();
+    const uint32_t expected = (uint32_t)((page_end - page_start) / PAGE_SIZE);
+    uint32_t head = 0U, prepared = 0U;
+    vmm_clone_block_t *block = 0;
+    int result = -4;
+
+    /* Phase 1: allocate, copy and claim, without publishing any PTE. */
     for (uintptr_t addr = page_start; addr < page_end; addr += PAGE_SIZE) {
-        uintptr_t source = vmm_translate_in_directory(page_directory, addr);
-        uint32_t frame = pmm_alloc_frame();
-        if (frame == 0U) {
-            vmm_irq_restore(irq);
-            return -4;
+        if (block == 0 || block->count == VMM_CLONE_BLOCK_FRAMES) {
+            uint32_t metadata = pmm_alloc_table_frame();
+            if (metadata == 0U) goto rollback;
+            KASSERT(pmm_is_table_frame(metadata));
+            block = (vmm_clone_block_t *)(uintptr_t)metadata;
+            block->next = head;
+            block->start = (uint32_t)addr;
+            block->count = 0U;
+            head = metadata;
         }
+
+        uint32_t frame = pmm_alloc_frame();
+        if (frame == 0U) goto rollback;
+        uintptr_t source = vmm_translate_in_directory(page_directory, addr);
         if (vmm_copy_phys(frame, source & PAGE_FRAME_MASK, PAGE_SIZE) != 0) {
             pmm_free_frame(frame);
-            vmm_irq_restore(irq);
-            return -6;
+            result = -6;
+            goto rollback;
         }
-        if (vmm_map_owned_user_frame(directory, addr, frame, flags) != 0) {
+        if (pmm_claim_user_frame(frame) != 0) {
             pmm_free_frame(frame);
-            vmm_irq_restore(irq);
-            return -5;
+            result = -5;
+            goto rollback;
         }
+        block->frames[block->count++] = frame;
+        ++prepared;
     }
 
+    KASSERT(prepared == expected);
+    KASSERT(target != vmm_read_cr3());
+    KASSERT(before >= expected);
+
+    /* Validate journal and existing tables before publishing anything. */
+    uint32_t validated = 0U;
+    for (uint32_t node = head; node != 0U;) {
+        KASSERT(pmm_is_table_frame(node));
+        block = (vmm_clone_block_t *)(uintptr_t)node;
+        KASSERT(block->count != 0U && block->count <= VMM_CLONE_BLOCK_FRAMES);
+        for (uint32_t i = 0U; i < block->count; ++i) {
+            uintptr_t addr = (uintptr_t)block->start + (uintptr_t)i * PAGE_SIZE;
+            KASSERT(addr >= page_start && addr < page_end);
+            uint32_t *table = vmm_get_table_from_directory(directory, vmm_dir_index(addr));
+            KASSERT(table != 0);
+            KASSERT((table[vmm_table_index(addr)] & (VMM_PAGE_PRESENT | VMM_PAGE_USER))
+                == VMM_PAGE_PRESENT);
+            KASSERT(pmm_is_user_frame(block->frames[i]));
+            ++validated;
+        }
+        node = block->next;
+    }
+    KASSERT(validated == expected);
+
+    /* Phase 2: publish in existing tables; no fallible operation remains.
+     * The inactive CR3 will receive a fresh TLB on its next activation. */
+    const uint32_t page_flags = VMM_PAGE_PRESENT | VMM_PAGE_USER |
+                                (flags & VMM_PAGE_RW);
+    for (uint32_t node = head; node != 0U;) {
+        block = (vmm_clone_block_t *)(uintptr_t)node;
+        for (uint32_t i = 0U; i < block->count; ++i) {
+            uintptr_t addr = (uintptr_t)block->start + (uintptr_t)i * PAGE_SIZE;
+            uint32_t dir_idx = vmm_dir_index(addr);
+            uint32_t *table = vmm_get_table_from_directory(directory, dir_idx);
+            directory[dir_idx] |= VMM_PAGE_USER;
+            table[vmm_table_index(addr)] = block->frames[i] | page_flags;
+        }
+        node = block->next;
+    }
+    vmm_clone_release(head, 0U);
+    KASSERT(pmm_free_frame_count() == before - expected);
     vmm_irq_restore(irq);
     return 0;
+
+rollback:
+    vmm_clone_release(head, 1U);
+    KASSERT(pmm_free_frame_count() == before);
+    vmm_irq_restore(irq);
+    return result;
 }
 
 /* A successful private map transfers an exclusive frame to VMM ownership. */
@@ -2010,6 +2116,182 @@ cleanup:
     if (a != 0U) vmm_destroy_address_space(a);
     KASSERT(address_space_count == 0U);
     KASSERT(pmm_free_frame_count() == initial);
+    vmm_irq_restore(irq);
+    return status;
+}
+
+/*
+ * Exhaust actual PMM capacity without heap or a giant stack array.
+ * Free ordinary frames hold a temporary singly-linked list in their first
+ * word. Ascending allocation avoids repeatedly scanning the exhausted prefix.
+ * Only the idle diagnostic may do this, with interrupts masked.
+ */
+static uint32_t vmm_clone_test_hold_frames(void)
+{
+    uint32_t head = 0U;
+    uint32_t next_min = PAGE_SIZE;
+    uint32_t frame;
+    while ((frame = pmm_alloc_frame_above(next_min)) != 0U) {
+        KASSERT(frame >= next_min);
+        int result = vmm_copy_to_phys(frame, &head, sizeof(head));
+        KASSERT(result == 0);
+        head = frame;
+        next_min = frame + PAGE_SIZE;
+    }
+    KASSERT(pmm_free_frame_count() == 0U);
+    return head;
+}
+
+static void vmm_clone_test_release_frames(uint32_t head)
+{
+    while (head != 0U) {
+        uint32_t next = 0U;
+        int result = vmm_copy_from_phys(&next, head, sizeof(next));
+        KASSERT(result == 0);
+        KASSERT(next == 0U || next < head);
+        pmm_free_frame(head);
+        head = next;
+    }
+}
+
+int vmm_test_clone(void)
+{
+    const uint32_t irq = vmm_irq_save_disable();
+    /* Two source pages across a PDE boundary, with an unrelated owned page. */
+    const uintptr_t va = 0x047FF000U;
+    const uintptr_t end = va + 2U * PAGE_SIZE;
+    const uintptr_t other_va = va - PAGE_SIZE;
+    if (!vmm_enabled || !temp_window_ready || address_space_count != 0U ||
+        vmm_read_cr3() != vmm_kernel_cr3() ||
+        vmm_get_table_from_directory(page_directory, vmm_dir_index(va)) != 0 ||
+        vmm_get_table_from_directory(page_directory, vmm_dir_index(va + PAGE_SIZE)) != 0) {
+        vmm_irq_restore(irq);
+        return -1;
+    }
+
+    const uint32_t initial = pmm_free_frame_count();
+    uint32_t source[2] = {0U, 0U}, mapped = 0U;
+    uint32_t target = 0U, other = 0U, reserve[2] = {0U, 0U};
+    uint32_t owned_other = 0U, held = 0U;
+    const uint32_t pattern[2] = {0xC0DEC001U, 0xC0DEC002U};
+    uint32_t pde[2], pte[2];
+    int status = -1;
+
+    for (uint32_t i = 0U; i < 2U; ++i) {
+        source[i] = pmm_alloc_frame();
+        if (source[i] == 0U) goto cleanup;
+        if (vmm_zero_phys(source[i], PAGE_SIZE) != 0 ||
+            vmm_copy_to_phys(source[i], &pattern[i], sizeof(uint32_t)) != 0 ||
+            vmm_copy_to_phys(source[i] + PAGE_SIZE - sizeof(uint32_t),
+                             &pattern[i], sizeof(uint32_t)) != 0) goto cleanup;
+        if (vmm_map_page(va + i * PAGE_SIZE, source[i],
+                         VMM_PAGE_USER | VMM_PAGE_RW) != 0) goto cleanup;
+        ++mapped;
+    }
+
+    target = vmm_create_address_space();
+    if (target == 0U) goto cleanup;
+    other = pmm_alloc_frame();
+    if (other == 0U) goto cleanup;
+    if (vmm_map_user_page(target, other_va, other, VMM_PAGE_RW) != 0) goto cleanup;
+    owned_other = other;
+    other = 0U;
+
+    uint32_t *directory = vmm_directory_from_cr3(target);
+    for (uint32_t i = 0U; i < 2U; ++i) {
+        uintptr_t addr = va + i * PAGE_SIZE;
+        pde[i] = directory[vmm_dir_index(addr)];
+        uint32_t *table = vmm_get_table_from_directory(directory, vmm_dir_index(addr));
+        KASSERT(table != 0);
+        pte[i] = table[vmm_table_index(addr)];
+    }
+    const uint32_t before = pmm_free_frame_count();
+
+    /* Invalid range includes an existing private mapping; no partial edits. */
+    int result = vmm_clone_user_range(target, other_va, end, VMM_PAGE_RW);
+    KASSERT(result == -3);
+    KASSERT(pmm_free_frame_count() == before);
+
+    /* Reserve two directly accessible frames, then exhaust all other RAM. */
+    for (uint32_t i = 0U; i < 2U; ++i) {
+        reserve[i] = pmm_alloc_table_frame();
+        if (reserve[i] == 0U) goto cleanup;
+    }
+    held = vmm_clone_test_hold_frames();
+
+    /* No journal frame available. */
+    result = vmm_clone_user_range(target, va, end, VMM_PAGE_RW);
+    KASSERT(result == -4);
+    KASSERT(pmm_free_frame_count() == 0U);
+
+    /* One journal and one private frame fit. The second data allocation
+     * must fail after the first copy and claim, not before preparation. */
+    for (uint32_t i = 0U; i < 2U; ++i) {
+        pmm_free_table_frame(reserve[i]);
+        reserve[i] = 0U;
+    }
+    KASSERT(pmm_free_frame_count() == 2U);
+    result = vmm_clone_user_range(target, va, end, VMM_PAGE_RW);
+    KASSERT(result == -4);
+    KASSERT(pmm_free_frame_count() == 2U);
+    for (uint32_t i = 0U; i < 2U; ++i) {
+        uintptr_t addr = va + i * PAGE_SIZE;
+        KASSERT(directory[vmm_dir_index(addr)] == pde[i]);
+        uint32_t *table = vmm_get_table_from_directory(directory, vmm_dir_index(addr));
+        KASSERT(table != 0);
+        KASSERT(table[vmm_table_index(addr)] == pte[i]);
+        KASSERT(!pmm_is_user_frame(source[i]));
+    }
+    KASSERT(vmm_translate_address_space(target, other_va) == owned_other);
+    KASSERT(pmm_is_user_frame(owned_other));
+    vmm_clone_test_release_frames(held);
+    held = 0U;
+    KASSERT(pmm_free_frame_count() == before);
+
+    /* Retry on the same destination: both pages become private and read-only. */
+    result = vmm_clone_user_range(target, va, end, 0U);
+    KASSERT(result == 0);
+    KASSERT(pmm_free_frame_count() == before - 2U);
+    uint32_t clones[2];
+    for (uint32_t i = 0U; i < 2U; ++i) {
+        uintptr_t addr = va + i * PAGE_SIZE;
+        uint32_t flags = 0U, first = 0U, last = 0U;
+        clones[i] = (uint32_t)vmm_translate_address_space(target, addr);
+        KASSERT(clones[i] != 0U && clones[i] != source[i]);
+        KASSERT(pmm_is_user_frame(clones[i]));
+        result = vmm_get_page_flags_address_space(target, addr, &flags);
+        KASSERT(result == 0 && flags == (VMM_PAGE_PRESENT | VMM_PAGE_USER));
+        result = vmm_copy_from_phys(&first, clones[i], sizeof(first));
+        KASSERT(result == 0 && first == pattern[i]);
+        result = vmm_copy_from_phys(&last, clones[i] + PAGE_SIZE - sizeof(last), sizeof(last));
+        KASSERT(result == 0 && last == pattern[i]);
+        KASSERT(vmm_translate_in_directory(page_directory, addr) == source[i]);
+    }
+    KASSERT(clones[0] != clones[1]);
+    KASSERT(vmm_translate_address_space(target, other_va) == owned_other);
+    result = vmm_clone_user_range(target, va, end, VMM_PAGE_RW);
+    KASSERT(result == -3);
+    KASSERT(pmm_free_frame_count() == before - 2U);
+    status = 0;
+
+cleanup:
+    if (held != 0U) vmm_clone_test_release_frames(held);
+    for (uint32_t i = 0U; i < 2U; ++i) {
+        if (reserve[i] != 0U) pmm_free_table_frame(reserve[i]);
+    }
+    if (other != 0U) pmm_free_frame(other);
+    if (target != 0U) vmm_destroy_address_space(target);
+    while (mapped != 0U) {
+        --mapped;
+        int removed = vmm_unmap_page(va + mapped * PAGE_SIZE);
+        KASSERT(removed == 0);
+    }
+    for (uint32_t i = 0U; i < 2U; ++i) {
+        if (source[i] != 0U) pmm_free_frame(source[i]);
+    }
+    KASSERT(address_space_count == 0U);
+    KASSERT(pmm_free_frame_count() == initial);
+    KASSERT(vmm_read_cr3() == vmm_kernel_cr3());
     vmm_irq_restore(irq);
     return status;
 }
