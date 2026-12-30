@@ -15,6 +15,7 @@
 #include <kernel/sched.h>
 #include <arch/x86/fpu.h>
 #include <arch/x86/tss.h>
+#include <arch/x86/protection.h>
 #include <kernel/version.h>
 #include <kernel/serial.h>
 #include <kernel/fd.h>
@@ -30,14 +31,6 @@ struct exception_info {
 /* Símbolos exportados pelo Linker Script para delimitação das seções da memória do Kernel */
 extern uint8_t _kernel_start;
 extern uint8_t _kernel_end;
-extern uint8_t _text_start;
-extern uint8_t _text_end;
-extern uint8_t _rodata_start;
-extern uint8_t _rodata_end;
-extern uint8_t _user_text_start;
-extern uint8_t _user_text_end;
-extern uint8_t _user_data_start;
-extern uint8_t _user_data_end;
 extern uint8_t stack_top;
 
 /* Tabela de nomes e siglas das exceções da CPU x86 */
@@ -109,53 +102,13 @@ static int multiboot2_first_module(
     return -1;
 }
 
-/* Mapeia um intervalo de memória física de forma alinhada a páginas de 4KB no VMM */
-static int map_range_flags(uintptr_t start, uintptr_t end, uint32_t flags) {
-    uintptr_t page_start = start & ~(uintptr_t)(VMM_PAGE_SIZE - 1U);
-    uintptr_t page_end = (end + VMM_PAGE_SIZE - 1U) & ~(uintptr_t)(VMM_PAGE_SIZE - 1U);
-
-    for (uintptr_t addr = page_start; addr < page_end; addr += VMM_PAGE_SIZE) {
-        if (vmm_map_page(addr, addr, flags) != 0) {
-            return -1;
-        }
-    }
-
-    return 0;
-}
-
-/* Aplica proteção de leitura/execução nas seções do Kernel (.text e .rodata) desativando o bit R/W */
-static void protect_kernel_ro_sections(void) {
-    if (map_range_flags((uintptr_t)&_text_start, (uintptr_t)&_text_end, 0) != 0) {
-        kernel_panic("failed to protect .text", 0);
-    }
-
-    if (map_range_flags((uintptr_t)&_rodata_start, (uintptr_t)&_rodata_end, 0) != 0) {
-        kernel_panic("failed to protect .rodata", 0);
-    }
-}
-
-/* Mapeia seções reservadas para executáveis de usuários com privilégios de Ring 3 (VMM_PAGE_USER) */
-static void map_user_sections(void) {
-    if (map_range_flags(
-        (uintptr_t)&_user_text_start,
-        (uintptr_t)&_user_text_end,
-        VMM_PAGE_USER) != 0) {
-            kernel_panic("failed to map .usertext", 0);
-        }
-    
-    if (map_range_flags(
-        (uintptr_t)&_user_data_start,
-        (uintptr_t)&_user_data_end,
-        VMM_PAGE_USER | VMM_PAGE_RW) != 0) {
-            kernel_panic("failed to map .userdata", 0);
-        }
-}
-
 /* Diagnostica a causa provável de um Page Fault com base no endereço e no código de erro */
 static void page_fault_classify(registers_t *r, uint32_t addr, uint32_t err) {
     vga_puts("Type: ");
 
-    if ((err & PF_PRESENT) && (err & PF_WRITE)) {
+    if (err & PF_RESERVED) {
+        vga_puts("RESERVED PAGE-TABLE BIT VIOLATION");
+    } else if ((err & PF_PRESENT) && (err & PF_WRITE)) {
         vga_puts("WRITE TO READ-ONLY PAGE");
     } else if (!(err & PF_PRESENT)) {
         uint32_t stack_guard = (r->esp & ~(uint32_t)(VMM_PAGE_SIZE - 1U)) - VMM_PAGE_SIZE;
@@ -167,8 +120,6 @@ static void page_fault_classify(registers_t *r, uint32_t addr, uint32_t err) {
         } else {
             vga_puts("NON-PRESENT PAGE / INVALID ACCESS");
         }
-    } else if (err & PF_RESERVED) {
-        vga_puts("RESERVED PAGE-TABLE BIT VIOLATION");
     } else if (err & PF_INSTR) {
         vga_puts("INSTRUCTION FETCH FAULT");
     } else {
@@ -388,8 +339,7 @@ void kernel_main(uint32_t mb_info_addr) {
    pmm_init_from_multiboot(mb_info_addr, (uintptr_t)&_kernel_start, (uintptr_t)&_kernel_end);
    vmm_init();
    sched_set_bootstrap_address_space(vmm_kernel_space());
-   protect_kernel_ro_sections();
-   map_user_sections();
+   x86_protect_boot_sections();
    kmalloc_init();
 
    /* Carregamento do RAMFS a partir do módulo da initrd na memória física */

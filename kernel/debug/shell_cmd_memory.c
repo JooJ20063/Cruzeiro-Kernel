@@ -4,6 +4,9 @@
 #include <kernel/pmm.h>
 #include <kernel/vmm.h>
 #include <kernel/kmalloc.h>
+#ifndef __x86_64__
+#include <arch/x86/protection.h>
+#endif
 
 #define KHEAP_SLOTS 16
 
@@ -398,5 +401,16 @@ void shell_cmd_vmmtlb(void)
     } else {
         vga_puts("vmmtlb: skipped (test state or insufficient resources)\n");
     }
+}
+#endif
+
+#ifndef __x86_64__
+void shell_cmd_vmmprot(void)
+{
+    if (x86_test_boot_protection() != 0) {
+        klog_warn("vmmprot: run with no user address spaces");
+        return;
+    }
+    vga_puts("vmmprot: WP NULL TEXT RODATA DATA BORROWED OK\n");
 }
 #endif

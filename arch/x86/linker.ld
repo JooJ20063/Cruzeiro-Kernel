@@ -28,6 +28,7 @@ SECTIONS
     .rodata ALIGN(4K) : {
         _rodata_start = .;
         *(.rodata*)
+        *(.eh_frame*) /* Metadados de unwind também são somente leitura. */
         _rodata_end = .;
     }
 
@@ -49,6 +50,7 @@ SECTIONS
     .data ALIGN(4K) : {
         _data_start = .;
         *(.data*)
+        *(.got*)    /* Tabelas de endereços do código gerado pelo compilador. */
         _data_end = .;
     }
 

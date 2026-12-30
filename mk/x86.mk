@@ -52,6 +52,7 @@ C_SRCS := \
 	kernel/uaccess/uaccess.c \
 	arch/x86/mm/vmm.c \
 	arch/x86/mm/paging.c \
+	arch/x86/mm/protection.c \
 	arch/x86/mm/tlb.c \
 	arch/x86/cpu/idt.c \
 	arch/x86/cpu/irq.c \
@@ -73,7 +74,7 @@ ASM_OBJS := $(addprefix $(BUILD_DIR)/,$(ASM_SRCS:.s=.o))
 OBJS := $(C_OBJS) $(ASM_OBJS)
 DEPS := $(C_OBJS:.o=.d)
 
-$(KERNEL_X86): $(OBJS)
+$(KERNEL_X86): $(OBJS) arch/x86/linker.ld
 	$(LD) $(LDFLAGS) -o $@ $(OBJS)
 
 $(BUILD_DIR)/%.o: %.c

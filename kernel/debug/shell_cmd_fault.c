@@ -34,21 +34,24 @@ static void force_stack_overflow(uint32_t depth) {
 /* Comando: pfault — Provoca falhas de página deliberadas para validação do handler #PF */
 void shell_cmd_pfault(const char *arg) {
     if (arg == 0 || *arg == 0){
-        klog_warn("usage: pfault [null|readonly|invalid|stack]");
+        klog_warn("usage: pfault [null|readonly|text|invalid|stack]");
         return;
     }
 
     if (shell_str_eq(arg, "null")) {
-        volatile uint32_t *p = (volatile uint32_t *)0x0;
-        *p = 0xDEADBEEFU;
-        return;
+        uintptr_t address = 0U;
+        asm volatile ("movl %1, (%0)" : : "r"(address), "r"(0xDEADBEEFU) : "memory");
+        kernel_panic("pfault: unexpected successful null write", 0);
     }
 
-    if (shell_str_eq(arg, "readonly")) {
-        extern uint8_t _rodata_start;
-        volatile uint32_t *p = (volatile uint32_t *)&_rodata_start;
-        *p = 0xCAFEBABEU;
-        return;
+    if (shell_str_eq(arg, "readonly") || shell_str_eq(arg, "text")) {
+        extern uint8_t _rodata_start, _text_start;
+        /* Write the same byte: still a real write, without corrupting code
+         * or constants if protection is broken. */
+        volatile uint8_t *p = shell_str_eq(arg, "text")
+            ? &_text_start : &_rodata_start;
+        *p = *p;
+        kernel_panic("pfault: unexpected successful write to read-only page", 0);
     }
 
     if (shell_str_eq(arg, "invalid")) {
@@ -62,7 +65,7 @@ void shell_cmd_pfault(const char *arg) {
         return;
     }
 
-    klog_warn("usage: pfault [null|readonly|invalid|stack]");
+    klog_warn("usage: pfault [null|readonly|text|invalid|stack]");
 }
 
 /* Comando: panic — Provoca parada de emergência do Kernel por diferentes causas */

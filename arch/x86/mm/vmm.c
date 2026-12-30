@@ -570,12 +570,13 @@ static void vmm_map_identity(uint32_t megabytes) {
     for (uintptr_t addr = PAGE_SIZE;
          addr < limit;
          addr += PAGE_SIZE) {
-        (void)vmm_map_page_in_directory(
+        int result = vmm_map_page_in_directory(
             page_directory,
             addr,
             addr,
             VMM_PAGE_RW
         );
+        KASSERT(result == 0);
     }
 }
 
@@ -595,7 +596,8 @@ void vmm_init(void) {
     }
 
     vmm_map_identity(VMM_BOOTSTRAP_MB);
-    (void)vmm_prepare_temp_window();
+    int result = vmm_prepare_temp_window();
+    KASSERT(result == 0);
 
     x86_paging_enable((uint32_t)(uintptr_t)page_directory);
 
@@ -1388,6 +1390,7 @@ int vmm_map_pages(
         return -3;
     }
     if (!frames || page_count == 0U || dir_idx >= PAGE_ENTRIES ||
+        virt_addr < PAGE_SIZE ||
         (virt_addr & (PAGE_SIZE - 1U)) != 0U ||
         page_count > PAGE_ENTRIES - table_idx) {
         return -2;

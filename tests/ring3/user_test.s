@@ -686,6 +686,31 @@ user_fault_test_entry:
     jmp 1b
 
 
+# Direct CPU accesses: no uaccess software check involved.
+# Expected x86 #PF error codes: kernel read=0x5, kernel write=0x7,
+# user read-only text write=0x7. A returned access exits with sentinel 99.
+.global user_prot_kernel_read
+user_prot_kernel_read:
+    movl x86_protection_probe, %eax
+    jmp user_prot_unexpected
+
+.global user_prot_kernel_write
+user_prot_kernel_write:
+    movl $0xDEADBEEF, x86_protection_probe
+    jmp user_prot_unexpected
+
+.global user_prot_text_write
+user_prot_text_write:
+    movb user_prot_text_write, %al
+    movb %al, user_prot_text_write
+
+user_prot_unexpected:
+    mov $2, %eax
+    mov $99, %ebx
+    int $0x80
+1:
+    jmp 1b
+
 # Dados graváveis utilizados pelos testes vinculados ao kernel.
 .section .userdata, "aw", @progbits
 .align 16

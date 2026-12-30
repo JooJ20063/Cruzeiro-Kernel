@@ -6,6 +6,9 @@
 #ifndef __x86_64__
 extern void user_test_entry(void);
 extern void user_fault_test_entry(void);
+extern void user_prot_kernel_read(void);
+extern void user_prot_kernel_write(void);
+extern void user_prot_text_write(void);
 extern void user_ud_test_entry(void);
 extern void user_gp_test_entry(void);
 extern void user_aspace_test_entry(void);
@@ -112,6 +115,27 @@ void shell_cmd_ring3as(void) {
         vga_putdec((uint32_t)second);
         vga_puts("\n");
 
+}
+
+/* Each task must fault independently; exit 99 means hardware allowed access. */
+void shell_cmd_ring3prot(void)
+{
+    const char *names[] = {"prot-kread", "prot-kwrite", "prot-utext"};
+    void (*entries[])(void) = {
+        user_prot_kernel_read, user_prot_kernel_write, user_prot_text_write
+    };
+    for (uint32_t i = 0U; i < 3U; ++i) {
+        int pid = sched_create_user_task(names[i], entries[i],
+            (uintptr_t)&user_stack_top);
+        if (pid < 0) {
+            klog_warn("ring3prot: task creation failed; reap any started tasks");
+            return;
+        }
+        vga_puts(names[i]);
+        vga_puts(" pid=");
+        vga_putdec((uint32_t)pid);
+        vga_puts("\n");
+    }
 }
 
 #endif /* !__x86_64__ */
