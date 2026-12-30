@@ -13,7 +13,7 @@ void process_system_init(void) {
 
 /**
  * Inicializa a estrutura de processo do Bootstrap/Idle (PID 0).
- * Executa em Ring 0 e utiliza o CR3 padrão do Kernel sem alocar novos recursos.
+ * Executa em Ring 0 e utiliza o espaço de endereçamento padrão do Kernel sem alocar novos recursos.
  */
 void process_init_bootstrap(process_t *process, const char *name) {
     if (process == 0) {
@@ -24,20 +24,20 @@ void process_init_bootstrap(process_t *process, const char *name) {
     process->parent_pid = 0U;
     process->name = name;
     process->exit_code = 0;
-    process->cr3 = 0U;
+    process->address_space = VMM_SPACE_NONE;
     process->exited = 0U;
     fd_table_init(&process->fds);
 }
 
 /**
  * Aloca e inicializa uma nova estrutura de processo (process_t) no Heap do Kernel.
- * Atribui um PID único, associa o espaço de endereçamento (CR3) e vincula
+ * Atribui um PID único, associa o espaço de endereçamento e vincula
  * automaticamente os descritores padrão (stdin, stdout, stderr) ao nó /dev/tty1.
  */
 process_t *process_create(
     const char *name,
     uint32_t parent_pid,
-    uint32_t cr3
+    vmm_space_t space
 ) {
     process_t *process =
         (process_t *)kmalloc((uint32_t)sizeof(process_t));
@@ -50,7 +50,7 @@ process_t *process_create(
     process->parent_pid = parent_pid;
     process->name = name;
     process->exit_code = 0;
-    process->cr3 = cr3;
+    process->address_space = space;
     process->exited = 0U;
     fd_table_init(&process->fds);
 
@@ -89,7 +89,7 @@ void process_mark_exit(process_t *process, int32_t exit_code) {
 
 /**
  * Destrói completamente um processo liberando todos os seus recursos:
- * fecha a tabela de descritores, destrói o espaço de memória virtual no VMM (CR3)
+ * fecha a tabela de descritores, destrói o espaço de memória virtual no VMM
  * e libera a estrutura no heap do kernel via kfree.
  */
 void process_destroy(process_t *process) {
@@ -98,6 +98,8 @@ void process_destroy(process_t *process) {
     }
 
     fd_table_close_all(&process->fds);
-    vmm_destroy_address_space(process->cr3);
+    vmm_space_t space = process->address_space;
+    process->address_space = VMM_SPACE_NONE;
+    vmm_destroy_address_space(space);
     kfree(process);
 }

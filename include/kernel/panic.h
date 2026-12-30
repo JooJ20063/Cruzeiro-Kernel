@@ -21,4 +21,4 @@
  * Imprime o motivo do erro e realiza o dump completo dos registradores passados em 'regs'
  * antes de desativar as interrupções e travar a CPU.
  */
-void kernel_panic(const char *reason, const registers_t *regs);
+void kernel_panic(const char *reason, const registers_t *regs) __attribute__((noreturn));

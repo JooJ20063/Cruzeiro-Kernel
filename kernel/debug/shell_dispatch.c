@@ -115,10 +115,10 @@ void shell_run_command(const char *cmd) {
         vga_puts(vmm_is_enabled() ? "ON" : "OFF");
         vga_puts(" wp=");
         vga_puts(vmm_wp_is_enabled() ? "ON" : "OFF");
-        vga_puts(" cr3=");
-        vga_puthex(vmm_current_cr3());
+        vga_puts(" space=");
+        vga_puthex((uint32_t)vmm_space_debug_id(vmm_current_space()));
         vga_puts(" kernel=");
-        vga_puthex(vmm_kernel_cr3());
+        vga_puthex((uint32_t)vmm_space_debug_id(vmm_kernel_space()));
         vga_puts(" spaces=");
         vga_putdec(vmm_address_space_count());
         vga_puts(" temp=");

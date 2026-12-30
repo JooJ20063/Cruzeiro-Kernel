@@ -617,41 +617,59 @@ uintptr_t vmm_fault_address(void)
     return x86_paging_fault_address();
 }
 
-/* Retorna o valor de CR3 pertencente ao espaço de endereçamento do Kernel */
-uint32_t vmm_kernel_cr3(void) {
-    return
-        (uint32_t)(uintptr_t)page_directory &
-        PAGE_FRAME_MASK;
+/* Only this backend encodes/decodes hardware roots as opaque handles. */
+static vmm_space_t x86_space_from_root(uint32_t root)
+{
+    return (vmm_space_t)(uintptr_t)root;
 }
 
-/* Retorna o CR3 atualmente carregado na CPU */
-uint32_t vmm_current_cr3(void) {
-    if (!vmm_enabled) {
-        return 0U;
-    }
-
-    return x86_paging_read_root();
+static uint32_t x86_root_from_space(vmm_space_t space)
+{
+    const uintptr_t raw = (uintptr_t)space;
+    /* Do not normalize attempts to pass tag bits or non-i386 addresses. */
+    if (raw != (raw & (uintptr_t)PAGE_FRAME_MASK)) return 0U;
+    return (uint32_t)raw;
 }
 
-/* Alterna o espaço de endereçamento ativo recarregando o registrador CR3 */
-void vmm_switch_address_space(uint32_t cr3) {
-    uint32_t target;
+static uint32_t vmm_kernel_root(void)
+{
+    return (uint32_t)(uintptr_t)page_directory & PAGE_FRAME_MASK;
+}
 
-    if (!vmm_enabled) {
-        return;
-    }
+vmm_space_t vmm_kernel_space(void)
+{
+    return x86_space_from_root(vmm_kernel_root());
+}
 
-    target =
-        (cr3 != 0U)
-            ? (cr3 & PAGE_FRAME_MASK)
-            : vmm_kernel_cr3();
+vmm_space_t vmm_current_space(void)
+{
+    if (!vmm_enabled) return VMM_SPACE_NONE;
+    return x86_space_from_root(x86_paging_read_root());
+}
 
-    if (target == x86_paging_read_root()) {
-        return;
-    }
+uintptr_t vmm_space_debug_id(vmm_space_t space)
+{
+    return (uintptr_t)x86_root_from_space(space);
+}
 
-    KASSERT(target == vmm_kernel_cr3() || vmm_address_space_registered(target));
-    x86_paging_load_root(target);
+uint8_t vmm_space_is_private(vmm_space_t space)
+{
+    const uintptr_t irq = irq_guard_enter();
+    const uint32_t root = x86_root_from_space(space);
+    const uint8_t valid = root != 0U && vmm_address_space_registered(root);
+    irq_guard_leave(irq);
+    return valid;
+}
+
+/* Switching an inactive root loads CR3 and invalidates non-global entries. */
+void vmm_switch_address_space(vmm_space_t space)
+{
+    if (!vmm_enabled) return;
+    const uint32_t target = (space == VMM_SPACE_NONE)
+        ? vmm_kernel_root() : x86_root_from_space(space);
+    KASSERT(target != 0U);
+    KASSERT(target == vmm_kernel_root() || vmm_address_space_registered(target));
+    if (target != x86_paging_read_root()) x86_paging_load_root(target);
 }
 
 /*
@@ -661,7 +679,7 @@ void vmm_switch_address_space(uint32_t cr3) {
  */
 static void vmm_release_directory(uint32_t target, uint8_t release_user)
 {
-    KASSERT(target != 0U && target != vmm_kernel_cr3());
+    KASSERT(target != 0U && target != vmm_kernel_root());
     KASSERT(pmm_is_table_frame(target));
     KASSERT(!vmm_address_space_registered(target));
     KASSERT(!vmm_enabled || target != x86_paging_read_root());
@@ -705,12 +723,12 @@ static void vmm_release_directory(uint32_t target, uint8_t release_user)
  * Serialize cloning and registration against global maps and scheduler
  * teardown. Publish only after every private table has been prepared.
  */
-uint32_t vmm_create_address_space(void)
+vmm_space_t vmm_create_address_space(void)
 {
     const uintptr_t irq = irq_guard_enter();
     if (!vmm_enabled || address_space_count >= VMM_MAX_ADDRESS_SPACES) {
         irq_guard_leave(irq);
-        return 0U;
+        return VMM_SPACE_NONE;
     }
 
     const uint32_t before = pmm_free_frame_count();
@@ -718,7 +736,7 @@ uint32_t vmm_create_address_space(void)
     uint32_t directory_frame = pmm_alloc_table_frame();
     if (directory_frame == 0U) {
         irq_guard_leave(irq);
-        return 0U;
+        return VMM_SPACE_NONE;
     }
 
     KASSERT(pmm_is_table_frame(directory_frame));
@@ -761,23 +779,23 @@ uint32_t vmm_create_address_space(void)
     KASSERT(before >= acquired);
     KASSERT(pmm_free_frame_count() == before - acquired);
     irq_guard_leave(irq);
-    return directory_frame;
+    return x86_space_from_root(directory_frame);
 
 rollback:
     vmm_release_directory(directory_frame, 0U);
     KASSERT(address_space_count == spaces_before);
     KASSERT(pmm_free_frame_count() == before);
     irq_guard_leave(irq);
-    return 0U;
+    return VMM_SPACE_NONE;
 }
 
 /* Only a registered address space is a valid public destruction target. */
-void vmm_destroy_address_space(uint32_t cr3)
+void vmm_destroy_address_space(vmm_space_t space)
 {
-    const uint32_t target = cr3 & PAGE_FRAME_MASK;
+    const uint32_t target = x86_root_from_space(space);
     const uintptr_t irq = irq_guard_enter();
 
-    if (target == 0U || target == vmm_kernel_cr3() ||
+    if (target == 0U || target == vmm_kernel_root() ||
         !vmm_address_space_registered(target)) {
         irq_guard_leave(irq);
         return;
@@ -786,7 +804,7 @@ void vmm_destroy_address_space(uint32_t cr3)
     KASSERT(pmm_is_table_frame(target));
     const uint32_t spaces_before = address_space_count;
     if (vmm_enabled && target == x86_paging_read_root()) {
-        vmm_switch_address_space(vmm_kernel_cr3());
+        vmm_switch_address_space(vmm_kernel_space());
     }
 
     vmm_unregister_address_space(target);
@@ -1100,11 +1118,11 @@ static void vmm_clone_release(uint32_t head, uint8_t abort)
  * before changing any destination PDE/PTE.
  */
 int vmm_clone_user_range(
-    uint32_t cr3, uintptr_t start, uintptr_t end, uint32_t flags)
+    vmm_space_t space, uintptr_t start, uintptr_t end, uint32_t flags)
 {
-    const uint32_t target = cr3 & PAGE_FRAME_MASK;
+    const uint32_t target = x86_root_from_space(space);
     const uintptr_t irq = irq_guard_enter();
-    if (target == 0U || target == vmm_kernel_cr3() ||
+    if (target == 0U || target == vmm_kernel_root() ||
         !vmm_address_space_registered(target) ||
         target == x86_paging_read_root() ||
         start < PAGE_SIZE || start >= end || end > VMM_USER_MAX_ADDR) {
@@ -1226,12 +1244,12 @@ rollback:
 
 /* A successful private map transfers an exclusive frame to VMM ownership. */
 int vmm_map_user_page(
-    uint32_t cr3, uintptr_t virt_addr, uintptr_t phys_addr, uint32_t flags)
+    vmm_space_t space, uintptr_t virt_addr, uintptr_t phys_addr, uint32_t flags)
 {
-    uint32_t target = cr3 & PAGE_FRAME_MASK;
+    uint32_t target = x86_root_from_space(space);
     const uintptr_t irq = irq_guard_enter();
 
-    if (target == 0U || target == vmm_kernel_cr3() ||
+    if (target == 0U || target == vmm_kernel_root() ||
         !vmm_address_space_registered(target)) {
         irq_guard_leave(irq);
         return -1;
@@ -1256,16 +1274,16 @@ int vmm_map_user_page(
 
 /* Atualiza as permissões de acesso de uma página no espaço de usuário do CR3 fornecido */
 int vmm_set_user_page_flags(
-    uint32_t cr3,
+    vmm_space_t space,
     uintptr_t virt_addr,
     uint32_t flags
 ) {
-    uint32_t target = cr3 & PAGE_FRAME_MASK;
+    uint32_t target = x86_root_from_space(space);
     uint32_t *directory;
     uint32_t current_flags;
 
     if (target == 0U ||
-        target == vmm_kernel_cr3() ||
+        target == vmm_kernel_root() ||
         !vmm_address_space_registered(target)) {
         return -1;
     }
@@ -1295,12 +1313,12 @@ int vmm_set_user_page_flags(
 
 /* Traduz um endereço virtual para endereço físico em um espaço de endereçamento (CR3) específico */
 uintptr_t vmm_translate_address_space(
-    uint32_t cr3,
+    vmm_space_t space,
     uintptr_t virt_addr
 ) {
-    uint32_t target = cr3 & PAGE_FRAME_MASK;
+    uint32_t target = x86_root_from_space(space);
 
-    if (target == vmm_kernel_cr3()) {
+    if (target == vmm_kernel_root()) {
         return vmm_translate_in_directory(
             page_directory,
             virt_addr
@@ -1320,17 +1338,17 @@ uintptr_t vmm_translate_address_space(
 
 /* Consulta as flags de uma página dentro de determinado espaço de endereçamento (CR3) */
 int vmm_get_page_flags_address_space(
-    uint32_t cr3,
+    vmm_space_t space,
     uintptr_t virt_addr,
     uint32_t *flags_out
 ) {
-    uint32_t target = cr3 & PAGE_FRAME_MASK;
+    uint32_t target = x86_root_from_space(space);
 
     if (flags_out == 0) {
         return -1;
     }
 
-    if (target == vmm_kernel_cr3()) {
+    if (target == vmm_kernel_root()) {
         return vmm_get_page_flags_in_directory(
             page_directory,
             virt_addr,
@@ -1654,31 +1672,32 @@ int vmm_test_transaction(void)
     const uintptr_t irq = irq_guard_enter();
 
     if (!vmm_enabled || address_space_count != 0U ||
-        x86_paging_read_root() != vmm_kernel_cr3() ||
+        x86_paging_read_root() != vmm_kernel_root() ||
         x86_paging_table(page_directory, idx) != 0) {
         irq_guard_leave(irq);
         return -1;
     }
 
     const uint32_t initial = pmm_free_frame_count();
-    uint32_t a = 0U, b = 0U, frame = 0U, replacement = 0U;
+    vmm_space_t a = VMM_SPACE_NONE, b = VMM_SPACE_NONE;
+    uint32_t frame = 0U, replacement = 0U;
     int status = -1;
 
     a = vmm_create_address_space();
-    if (a == 0U) goto cleanup;
+    if (a == VMM_SPACE_NONE) goto cleanup;
     b = vmm_create_address_space();
-    if (b == 0U) goto cleanup;
+    if (b == VMM_SPACE_NONE) goto cleanup;
     frame = pmm_alloc_frame_above(ARCH_MM_BOOTSTRAP_IDENTITY_END);
     if (frame == 0U) goto cleanup;
     replacement = pmm_alloc_frame_above(ARCH_MM_BOOTSTRAP_IDENTITY_END);
     if (replacement == 0U) goto cleanup;
 
     KASSERT(address_space_count == 2U);
-    uint32_t cr3s[] = {vmm_kernel_cr3(), a, b};
+    vmm_space_t spaces[] = {vmm_kernel_space(), a, b};
     uint32_t *directories[] = {
         page_directory,
-        x86_paging_directory(a),
-        x86_paging_directory(b)
+        x86_paging_directory(x86_root_from_space(a)),
+        x86_paging_directory(x86_root_from_space(b))
     };
     const uint32_t before = pmm_free_frame_count();
     const uint32_t frames[] = {frame, replacement};
@@ -1710,8 +1729,8 @@ int vmm_test_transaction(void)
         for (uint32_t page = 0U; page < 2U; ++page) {
             uintptr_t addr = va + (uintptr_t)page * PAGE_SIZE;
             uint32_t flags = 0U;
-            KASSERT(vmm_translate_address_space(cr3s[i], addr) == frames[page]);
-            result = vmm_get_page_flags_address_space(cr3s[i], addr, &flags);
+            KASSERT(vmm_translate_address_space(spaces[i], addr) == frames[page]);
+            result = vmm_get_page_flags_address_space(spaces[i], addr, &flags);
             KASSERT(result == 0);
             KASSERT(flags == (VMM_PAGE_PRESENT | VMM_PAGE_RW));
         }
@@ -1727,8 +1746,8 @@ int vmm_test_transaction(void)
         for (uint32_t page = 0U; page < 2U; ++page) {
             uintptr_t addr = va + (uintptr_t)page * PAGE_SIZE;
             uint32_t flags = 0U;
-            KASSERT(vmm_translate_address_space(cr3s[i], addr) == reversed[page]);
-            result = vmm_get_page_flags_address_space(cr3s[i], addr, &flags);
+            KASSERT(vmm_translate_address_space(spaces[i], addr) == reversed[page]);
+            result = vmm_get_page_flags_address_space(spaces[i], addr, &flags);
             KASSERT(result == 0);
             KASSERT(flags == VMM_PAGE_PRESENT);
         }
@@ -1740,7 +1759,7 @@ int vmm_test_transaction(void)
     result = vmm_unmap_page(va + PAGE_SIZE);
     KASSERT(result == 0);
     for (uint32_t i = 0U; i < 3U; ++i) {
-        KASSERT(vmm_translate_address_space(cr3s[i], va) == 0U);
+        KASSERT(vmm_translate_address_space(spaces[i], va) == 0U);
         KASSERT(directories[i][idx] == 0U);
     }
     KASSERT(pmm_free_frame_count() == before);
@@ -1749,7 +1768,7 @@ int vmm_test_transaction(void)
     vmm_test_prepare_oom(va, frames, 2U);
     for (uint32_t i = 0U; i < 3U; ++i) {
         KASSERT(directories[i][idx] == 0U);
-        KASSERT(vmm_translate_address_space(cr3s[i], va) == 0U);
+        KASSERT(vmm_translate_address_space(spaces[i], va) == 0U);
     }
 
     /* Seed only the kernel directory, then fail on the third target.
@@ -1765,11 +1784,11 @@ int vmm_test_transaction(void)
     KASSERT(page_directory[idx] == old_pde);
     KASSERT(table[slot] == old_pte);
     KASSERT(table[slot + 1U] == 0U);
-    KASSERT(vmm_translate_address_space(cr3s[0], va) == frame);
+    KASSERT(vmm_translate_address_space(spaces[0], va) == frame);
 
     for (uint32_t i = 1U; i < 3U; ++i) {
         KASSERT(directories[i][idx] == 0U);
-        KASSERT(vmm_translate_address_space(cr3s[i], va) == 0U);
+        KASSERT(vmm_translate_address_space(spaces[i], va) == 0U);
     }
 
     result = vmm_unmap_page_in_directory(page_directory, va);
@@ -1782,8 +1801,8 @@ int vmm_test_transaction(void)
 cleanup:
     if (replacement != 0U) pmm_free_frame(replacement);
     if (frame != 0U) pmm_free_frame(frame);
-    if (b != 0U) vmm_destroy_address_space(b);
-    if (a != 0U) vmm_destroy_address_space(a);
+    if (b != VMM_SPACE_NONE) vmm_destroy_address_space(b);
+    if (a != VMM_SPACE_NONE) vmm_destroy_address_space(a);
 
     KASSERT(address_space_count == 0U);
     KASSERT(pmm_free_frame_count() == initial);
@@ -1815,8 +1834,8 @@ static int vmm_test_create_oom(void)
     }
 
     const uint32_t exhausted = pmm_free_frame_count();
-    uint32_t failed = vmm_create_address_space();
-    KASSERT(failed == 0U);
+    vmm_space_t failed = vmm_create_address_space();
+    KASSERT(failed == VMM_SPACE_NONE);
     KASSERT(address_space_count == 0U);
     KASSERT(pmm_free_frame_count() == exhausted);
 
@@ -1829,7 +1848,7 @@ static int vmm_test_create_oom(void)
         }
         const uint32_t before = pmm_free_frame_count();
         failed = vmm_create_address_space();
-        KASSERT(failed == 0U);
+        KASSERT(failed == VMM_SPACE_NONE);
         KASSERT(address_space_count == 0U);
         KASSERT(pmm_free_frame_count() == before);
         status = 0;
@@ -1854,13 +1873,13 @@ int vmm_test_lifecycle(void)
 {
     const uintptr_t irq = irq_guard_enter();
     if (!vmm_enabled || address_space_count != 0U ||
-        x86_paging_read_root() != vmm_kernel_cr3()) {
+        x86_paging_read_root() != vmm_kernel_root()) {
         irq_guard_leave(irq);
         return -1;
     }
 
     const uint32_t initial = pmm_free_frame_count();
-    uint32_t dirs[VMM_MAX_ADDRESS_SPACES] = {0U};
+    vmm_space_t dirs[VMM_MAX_ADDRESS_SPACES] = {VMM_SPACE_NONE};
     uint32_t unregistered = 0U, data = 0U, count = 0U;
     int status = -1;
 
@@ -1869,9 +1888,12 @@ int vmm_test_lifecycle(void)
     if (unregistered == 0U) goto cleanup;
     mem_zero_u32((uint32_t *)(uintptr_t)unregistered, PAGE_ENTRIES);
     const uint32_t before_invalid = pmm_free_frame_count();
-    vmm_destroy_address_space(0U);
-    vmm_destroy_address_space(vmm_kernel_cr3());
-    vmm_destroy_address_space(unregistered);
+    KASSERT(!vmm_space_is_private(VMM_SPACE_NONE));
+    KASSERT(!vmm_space_is_private(vmm_kernel_space()));
+    KASSERT(!vmm_space_is_private(x86_space_from_root(unregistered)));
+    vmm_destroy_address_space(VMM_SPACE_NONE);
+    vmm_destroy_address_space(vmm_kernel_space());
+    vmm_destroy_address_space(x86_space_from_root(unregistered));
     KASSERT(pmm_free_frame_count() == before_invalid);
     KASSERT(pmm_is_table_frame(unregistered));
     KASSERT(address_space_count == 0U);
@@ -1879,25 +1901,38 @@ int vmm_test_lifecycle(void)
     unregistered = 0U;
 
     dirs[0] = vmm_create_address_space();
-    if (dirs[0] == 0U) goto cleanup;
+    if (dirs[0] == VMM_SPACE_NONE) goto cleanup;
     count = 1U;
+    KASSERT(vmm_space_is_private(dirs[0]));
+    /* An opaque handle must be canonical; tag bits must not select a live space. */
+    const vmm_space_t malformed =
+        x86_space_from_root(x86_root_from_space(dirs[0]) | 1U);
+    const uint32_t before_malformed = pmm_free_frame_count();
+    KASSERT(!vmm_space_is_private(malformed));
+    vmm_destroy_address_space(malformed);
+    KASSERT(vmm_space_is_private(dirs[0]));
+    KASSERT(pmm_free_frame_count() == before_malformed);
     data = pmm_alloc_frame_above(ARCH_MM_BOOTSTRAP_IDENTITY_END);
     if (data == 0U) goto cleanup;
     int result = vmm_map_user_page(dirs[0], 0x04000000U, data, VMM_PAGE_RW);
     if (result != 0) goto cleanup;
     KASSERT(vmm_translate_address_space(dirs[0], 0x04000000U) == data);
+    KASSERT(vmm_translate_address_space(malformed, 0x04000000U) == 0U);
+    uint32_t invalid_flags = 0U;
+    KASSERT(vmm_get_page_flags_address_space(malformed, 0x04000000U, &invalid_flags) != 0);
     data = 0U; /* Now owned by the registered private mapping. */
-    uint32_t retired = dirs[0];
+    vmm_space_t retired = dirs[0];
     vmm_switch_address_space(retired);
-    KASSERT(x86_paging_read_root() == retired);
+    KASSERT(vmm_current_space() == retired);
     vmm_destroy_address_space(retired);
-    dirs[0] = 0U;
+    dirs[0] = VMM_SPACE_NONE;
     count = 0U;
-    KASSERT(x86_paging_read_root() == vmm_kernel_cr3());
+    KASSERT(x86_paging_read_root() == vmm_kernel_root());
     KASSERT(address_space_count == 0U);
     KASSERT(pmm_free_frame_count() == initial);
 
     /* A second destroy must not read or free a retired directory. */
+    KASSERT(!vmm_space_is_private(retired));
     vmm_destroy_address_space(retired);
     KASSERT(pmm_free_frame_count() == initial);
 
@@ -1906,22 +1941,22 @@ int vmm_test_lifecycle(void)
     /* Fill the address-space registry; a rejected create must not allocate. */
     while (count < VMM_MAX_ADDRESS_SPACES) {
         dirs[count] = vmm_create_address_space();
-        if (dirs[count] == 0U) goto cleanup;
+        if (dirs[count] == VMM_SPACE_NONE) goto cleanup;
         ++count;
     }
     KASSERT(address_space_count == VMM_MAX_ADDRESS_SPACES);
     const uint32_t full = pmm_free_frame_count();
-    uint32_t rejected = vmm_create_address_space();
-    KASSERT(rejected == 0U);
+    vmm_space_t rejected = vmm_create_address_space();
+    KASSERT(rejected == VMM_SPACE_NONE);
     KASSERT(pmm_free_frame_count() == full);
 
     /* Remove a middle slot, then verify the capacity can be reused. */
     const uint32_t middle = VMM_MAX_ADDRESS_SPACES / 2U;
     vmm_destroy_address_space(dirs[middle]);
-    dirs[middle] = 0U;
+    dirs[middle] = VMM_SPACE_NONE;
     KASSERT(address_space_count == VMM_MAX_ADDRESS_SPACES - 1U);
     dirs[middle] = vmm_create_address_space();
-    KASSERT(dirs[middle] != 0U);
+    KASSERT(dirs[middle] != VMM_SPACE_NONE);
     KASSERT(address_space_count == VMM_MAX_ADDRESS_SPACES);
     KASSERT(pmm_free_frame_count() == full);
     status = 0;
@@ -1931,17 +1966,17 @@ cleanup:
     if (unregistered != 0U) pmm_free_table_frame(unregistered);
     while (count != 0U) {
         --count;
-        if (dirs[count] != 0U) vmm_destroy_address_space(dirs[count]);
+        if (dirs[count] != VMM_SPACE_NONE) vmm_destroy_address_space(dirs[count]);
     }
     KASSERT(address_space_count == 0U);
     KASSERT(pmm_free_frame_count() == initial);
-    KASSERT(x86_paging_read_root() == vmm_kernel_cr3());
+    KASSERT(x86_paging_read_root() == vmm_kernel_root());
     irq_guard_leave(irq);
     return status;
 }
 
 /* Force private-page table OOM and verify that the failed claim is canceled. */
-static void vmm_test_user_map_oom(uint32_t cr3, uint32_t data)
+static void vmm_test_user_map_oom(vmm_space_t space, uint32_t data)
 {
     const uint32_t initial = pmm_free_frame_count();
     uint32_t held = 0U, frame;
@@ -1956,10 +1991,10 @@ static void vmm_test_user_map_oom(uint32_t cr3, uint32_t data)
     }
 
     const uint32_t before = pmm_free_frame_count();
-    int result = vmm_map_user_page(cr3, 0x08000000U, data, VMM_PAGE_RW);
+    int result = vmm_map_user_page(space, 0x08000000U, data, VMM_PAGE_RW);
     KASSERT(result == -1);
     KASSERT(!pmm_is_user_frame(data));
-    KASSERT(vmm_translate_address_space(cr3, 0x08000000U) == 0U);
+    KASSERT(vmm_translate_address_space(space, 0x08000000U) == 0U);
     KASSERT(pmm_free_frame_count() == before);
 
     while (held != 0U) {
@@ -1975,7 +2010,7 @@ int vmm_test_ownership(void)
 {
     const uintptr_t irq = irq_guard_enter();
     if (!vmm_enabled || address_space_count != 0U ||
-        x86_paging_read_root() != vmm_kernel_cr3() ||
+        x86_paging_read_root() != vmm_kernel_root() ||
         vmm_translate_in_directory(page_directory, 0x04000000U) != 0U ||
         x86_paging_table(page_directory,
             x86_paging_directory_index(0x08000000U)) != 0) {
@@ -1984,14 +2019,15 @@ int vmm_test_ownership(void)
     }
 
     const uint32_t initial = pmm_free_frame_count();
-    uint32_t a = 0U, b = 0U, frame = 0U, spare = 0U;
+    vmm_space_t a = VMM_SPACE_NONE, b = VMM_SPACE_NONE;
+    uint32_t frame = 0U, spare = 0U;
     const uintptr_t va = 0x04000000U;
     int status = -1;
 
     a = vmm_create_address_space();
-    if (a == 0U) goto cleanup;
+    if (a == VMM_SPACE_NONE) goto cleanup;
     b = vmm_create_address_space();
-    if (b == 0U) goto cleanup;
+    if (b == VMM_SPACE_NONE) goto cleanup;
     frame = pmm_alloc_frame_above(ARCH_MM_BOOTSTRAP_IDENTITY_END);
     if (frame == 0U) goto cleanup;
     spare = pmm_alloc_frame_above(ARCH_MM_BOOTSTRAP_IDENTITY_END);
@@ -2000,7 +2036,7 @@ int vmm_test_ownership(void)
     const uint32_t before = pmm_free_frame_count();
     int result = vmm_map_user_page(a, va, 0U, VMM_PAGE_RW);
     KASSERT(result == -4);
-    result = vmm_map_user_page(a, va, a, VMM_PAGE_RW);
+    result = vmm_map_user_page(a, va, x86_root_from_space(a), VMM_PAGE_RW);
     KASSERT(result == -4);
     KASSERT(pmm_free_frame_count() == before);
 
@@ -2036,8 +2072,8 @@ int vmm_test_ownership(void)
 cleanup:
     if (spare != 0U) pmm_free_frame(spare);
     if (frame != 0U) pmm_free_frame(frame);
-    if (b != 0U) vmm_destroy_address_space(b);
-    if (a != 0U) vmm_destroy_address_space(a);
+    if (b != VMM_SPACE_NONE) vmm_destroy_address_space(b);
+    if (a != VMM_SPACE_NONE) vmm_destroy_address_space(a);
     KASSERT(address_space_count == 0U);
     KASSERT(pmm_free_frame_count() == initial);
     irq_guard_leave(irq);
@@ -2052,7 +2088,7 @@ int vmm_test_clone(void)
     const uintptr_t end = va + 2U * PAGE_SIZE;
     const uintptr_t other_va = va - PAGE_SIZE;
     if (!vmm_enabled || !temp_window_ready || address_space_count != 0U ||
-        x86_paging_read_root() != vmm_kernel_cr3() ||
+        x86_paging_read_root() != vmm_kernel_root() ||
         x86_paging_table(page_directory, x86_paging_directory_index(va)) != 0 ||
         x86_paging_table(page_directory, x86_paging_directory_index(va + PAGE_SIZE)) != 0) {
         irq_guard_leave(irq);
@@ -2061,7 +2097,8 @@ int vmm_test_clone(void)
 
     const uint32_t initial = pmm_free_frame_count();
     uint32_t source[2] = {0U, 0U}, mapped = 0U;
-    uint32_t target = 0U, other = 0U, reserve[2] = {0U, 0U};
+    vmm_space_t target = VMM_SPACE_NONE;
+    uint32_t other = 0U, reserve[2] = {0U, 0U};
     uint32_t owned_other = 0U, held = 0U;
     const uint32_t pattern[2] = {0xC0DEC001U, 0xC0DEC002U};
     uint32_t pde[2], pte[2];
@@ -2080,14 +2117,15 @@ int vmm_test_clone(void)
     }
 
     target = vmm_create_address_space();
-    if (target == 0U) goto cleanup;
+    if (target == VMM_SPACE_NONE) goto cleanup;
     other = pmm_alloc_frame();
     if (other == 0U) goto cleanup;
     if (vmm_map_user_page(target, other_va, other, VMM_PAGE_RW) != 0) goto cleanup;
     owned_other = other;
     other = 0U;
 
-    uint32_t *directory = x86_paging_directory(target);
+    uint32_t *directory = x86_paging_directory(x86_root_from_space(target));
+    KASSERT(directory != 0);
     for (uint32_t i = 0U; i < 2U; ++i) {
         uintptr_t addr = va + i * PAGE_SIZE;
         pde[i] = directory[x86_paging_directory_index(addr)];
@@ -2170,7 +2208,7 @@ cleanup:
         if (reserve[i] != 0U) pmm_free_table_frame(reserve[i]);
     }
     if (other != 0U) pmm_free_frame(other);
-    if (target != 0U) vmm_destroy_address_space(target);
+    if (target != VMM_SPACE_NONE) vmm_destroy_address_space(target);
     while (mapped != 0U) {
         --mapped;
         int removed = vmm_unmap_page(va + mapped * PAGE_SIZE);
@@ -2181,7 +2219,7 @@ cleanup:
     }
     KASSERT(address_space_count == 0U);
     KASSERT(pmm_free_frame_count() == initial);
-    KASSERT(x86_paging_read_root() == vmm_kernel_cr3());
+    KASSERT(x86_paging_read_root() == vmm_kernel_root());
     irq_guard_leave(irq);
     return status;
 }
@@ -2198,7 +2236,7 @@ int vmm_test_tlb(void)
     const uintptr_t global_va = 0x05000000U;
     const uintptr_t private_va = 0x05400000U;
     if (!vmm_enabled || !temp_window_ready || address_space_count != 0U ||
-        x86_paging_read_root() != vmm_kernel_cr3() ||
+        x86_paging_read_root() != vmm_kernel_root() ||
         x86_paging_table(page_directory, x86_paging_directory_index(global_va)) != 0 ||
         x86_paging_table(page_directory, x86_paging_directory_index(private_va)) != 0) {
         irq_guard_leave(irq);
@@ -2208,7 +2246,8 @@ int vmm_test_tlb(void)
     const uint32_t initial = pmm_free_frame_count();
     const uint32_t pattern[4] = {0xC0011001U, 0xC0011002U, 0xC0012001U, 0xC0012002U};
     uint32_t frames[4] = {0U, 0U, 0U, 0U};
-    uint32_t a = 0U, b = 0U, mapped = 0U;
+    vmm_space_t a = VMM_SPACE_NONE, b = VMM_SPACE_NONE;
+    uint32_t mapped = 0U;
     int status = -1;
     volatile uint32_t *first = (volatile uint32_t *)global_va;
     volatile uint32_t *second = (volatile uint32_t *)(global_va + PAGE_SIZE);
@@ -2220,9 +2259,9 @@ int vmm_test_tlb(void)
         if (vmm_copy_to_phys(frames[i], &pattern[i], sizeof(pattern[i])) != 0) goto cleanup;
     }
     a = vmm_create_address_space();
-    if (a == 0U) goto cleanup;
+    if (a == VMM_SPACE_NONE) goto cleanup;
     b = vmm_create_address_space();
-    if (b == 0U) goto cleanup;
+    if (b == VMM_SPACE_NONE) goto cleanup;
 
     if (vmm_map_pages(global_va, frames, 2U, VMM_PAGE_RW) != 0) goto cleanup;
     mapped = 2U;
@@ -2230,20 +2269,20 @@ int vmm_test_tlb(void)
 
     /* Populate translations in both private roots before replacing a batch. */
     vmm_switch_address_space(a);
-    KASSERT(x86_paging_read_root() == a);
+    KASSERT(vmm_current_space() == a);
     KASSERT(*first == pattern[0] && *second == pattern[1]);
     vmm_switch_address_space(b);
-    KASSERT(x86_paging_read_root() == b);
+    KASSERT(vmm_current_space() == b);
     KASSERT(*first == pattern[0] && *second == pattern[1]);
 
     uint32_t reversed[2] = {frames[1], frames[0]};
     if (vmm_map_pages(global_va, reversed, 2U, VMM_PAGE_RW) != 0) goto cleanup;
     /* No CR3 reload here: INVLPG must make both new translations visible. */
-    KASSERT(x86_paging_read_root() == b);
+    KASSERT(vmm_current_space() == b);
     KASSERT(*first == pattern[1] && *second == pattern[0]);
     vmm_switch_address_space(a);
     KASSERT(*first == pattern[1] && *second == pattern[0]);
-    vmm_switch_address_space(vmm_kernel_cr3());
+    vmm_switch_address_space(vmm_kernel_space());
     KASSERT(*first == pattern[1] && *second == pattern[0]);
 
     /* Remove the last PTE of the table, then recreate it at the same VA. */
@@ -2253,14 +2292,14 @@ int vmm_test_tlb(void)
         KASSERT(result == 0);
         --mapped;
     }
-    KASSERT(x86_paging_table(x86_paging_directory(a),
+    KASSERT(x86_paging_table(x86_paging_directory(x86_root_from_space(a)),
         x86_paging_directory_index(global_va)) == 0);
     if (vmm_map_pages(global_va, frames, 2U, VMM_PAGE_RW) != 0) goto cleanup;
     mapped = 2U;
     KASSERT(*first == pattern[0] && *second == pattern[1]);
     vmm_switch_address_space(b);
     KASSERT(*first == pattern[0] && *second == pattern[1]);
-    vmm_switch_address_space(vmm_kernel_cr3());
+    vmm_switch_address_space(vmm_kernel_space());
 
     /* Same virtual address, distinct private physical pages. */
     if (vmm_map_user_page(a, private_va, frames[2], VMM_PAGE_RW) != 0) goto cleanup;
@@ -2268,33 +2307,33 @@ int vmm_test_tlb(void)
     if (vmm_map_user_page(b, private_va, frames[3], VMM_PAGE_RW) != 0) goto cleanup;
     frames[3] = 0U;
     vmm_switch_address_space(a);
-    KASSERT(x86_paging_read_root() == a && *private == pattern[2]);
+    KASSERT(vmm_current_space() == a && *private == pattern[2]);
     *private = 0xC0012AAAU;
     vmm_switch_address_space(b);
-    KASSERT(x86_paging_read_root() == b && *private == pattern[3]);
+    KASSERT(vmm_current_space() == b && *private == pattern[3]);
     *private = 0xC0012BBBU;
     vmm_switch_address_space(a);
     KASSERT(*private == 0xC0012AAAU);
     vmm_switch_address_space(b);
     KASSERT(*private == 0xC0012BBBU);
-    vmm_switch_address_space(vmm_kernel_cr3());
+    vmm_switch_address_space(vmm_kernel_space());
     KASSERT(vmm_translate(private_va) == 0U);
     KASSERT(vmm_wp_is_enabled());
     status = 0;
 
 cleanup:
-    vmm_switch_address_space(vmm_kernel_cr3());
+    vmm_switch_address_space(vmm_kernel_space());
     while (mapped != 0U) {
         --mapped;
         int removed = vmm_unmap_page(global_va + (uintptr_t)mapped * PAGE_SIZE);
         KASSERT(removed == 0);
     }
-    if (b != 0U) vmm_destroy_address_space(b);
-    if (a != 0U) vmm_destroy_address_space(a);
+    if (b != VMM_SPACE_NONE) vmm_destroy_address_space(b);
+    if (a != VMM_SPACE_NONE) vmm_destroy_address_space(a);
     for (uint32_t i = 0U; i < 4U; ++i) {
         if (frames[i] != 0U) pmm_free_frame(frames[i]);
     }
-    KASSERT(x86_paging_read_root() == vmm_kernel_cr3());
+    KASSERT(x86_paging_read_root() == vmm_kernel_root());
     KASSERT(address_space_count == 0U);
     KASSERT(pmm_free_frame_count() == initial);
     irq_guard_leave(irq);

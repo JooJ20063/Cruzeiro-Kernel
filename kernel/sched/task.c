@@ -150,14 +150,14 @@ static void update_tss_for_task(task_t *task) {
     tss_set_kernel_stack(stack_top);
 }
 
-/* Ativa o espaço de memória virtual (CR3) pertencente ao processo da tarefa informada */
+/* Ativa o espaço de memória virtual pertencente ao processo da tarefa informada */
 static void activate_task_address_space(task_t *task) {
     if (task == 0 || task->process == 0) {
-        vmm_switch_address_space(vmm_kernel_cr3());
+        vmm_switch_address_space(vmm_kernel_space());
         return;
     }
 
-    vmm_switch_address_space(task->process->cr3);
+    vmm_switch_address_space(task->process->address_space);
 }
 
 /* Localiza a próxima tarefa no estado TASK_READY a partir da tarefa atual (Round-Robin) */
@@ -225,10 +225,10 @@ void sched_init(uint32_t quantum_ticks) {
     current = &idle_task;
 }
 
-/* Atribui o CR3 inicial do Kernel à tarefa Bootstrap/Idle */
-void sched_set_bootstrap_address_space(uint32_t cr3) {
-    idle_process.cr3 =
-        (cr3 != 0U) ? cr3 : vmm_kernel_cr3();
+/* Atribui o espaço de endereçamento inicial do Kernel à tarefa Bootstrap/Idle */
+void sched_set_bootstrap_address_space(vmm_space_t space) {
+    idle_process.address_space =
+        (space != VMM_SPACE_NONE) ? space : vmm_kernel_space();
 }
 
 /* Coloca a tarefa atual em suspensão por um número fixo de ticks do timer */
@@ -645,16 +645,34 @@ uint32_t sched_current_ppid(void){
     return current->process->parent_pid;
 }
 
+/* Each private space has exactly one owning process in the current model.
+ * Includes zombies until their resources have actually been collected.
+ * Caller holds the scheduler IRQ guard. */
+static uint8_t sched_space_attached(vmm_space_t space)
+{
+    if (task_list == 0) return 0U;
+    task_t *task = task_list;
+    do {
+        if (task->process != 0 && task->process->address_space == space) return 1U;
+        task = task->next;
+    } while (task != task_list);
+    return 0U;
+}
+
 /*
  * Construct a task privately. All fallible allocations (including the FPU
  * context) precede process ownership transfer and scheduler publication.
- * The supplied CR3 remains the caller's responsibility on every failure.
+ * The supplied address space remains the caller's responsibility on every failure.
  */
 static int sched_create_task(
     const char *name, uintptr_t entry, uintptr_t user_stack_top,
-    uint32_t cr3, uint8_t user)
+    vmm_space_t space, uint8_t user)
 {
     const uint32_t irq = irq_save_disable();
+    if (user && (!vmm_space_is_private(space) || sched_space_attached(space))) {
+        irq_restore(irq);
+        return -1;
+    }
     const uint32_t before = task_count;
     const uint32_t heap_before = kmalloc_bytes_used();
     int error = -2;
@@ -673,9 +691,9 @@ static int sched_create_task(
         (current != 0 && current->process != 0)
             ? current->process->pid : 0U;
 
-    /* Last fallible operation. process_create does not consume CR3 on failure. */
+    /* Last fallible operation. process_create does not consume the address space on failure. */
     error = -4;
-    process_t *process = process_create(name, parent_pid, cr3);
+    process_t *process = process_create(name, parent_pid, space);
     if (process == 0) goto free_fpu;
 
     mem_zero(stack, KERNEL_STACK_SIZE);
@@ -728,15 +746,15 @@ failed:
 int sched_create_kernel_task(const char *name, void (*entry)(void))
 {
     if (entry == 0) return -1;
-    return sched_create_task(name, (uintptr_t)entry, 0U, vmm_kernel_cr3(), 0U);
+    return sched_create_task(name, (uintptr_t)entry, 0U, vmm_kernel_space(), 0U);
 }
 
 int sched_create_user_task_in_address_space(
-    const char *name, uintptr_t entry, uintptr_t user_stack_top, uint32_t cr3)
+    const char *name, uintptr_t entry, uintptr_t user_stack_top, vmm_space_t space)
 {
     if (entry == 0U || user_stack_top == 0U ||
-        cr3 == 0U || cr3 == vmm_kernel_cr3()) return -1;
-    return sched_create_task(name, entry, user_stack_top, cr3, 1U);
+        space == VMM_SPACE_NONE || space == vmm_kernel_space()) return -1;
+    return sched_create_task(name, entry, user_stack_top, space, 1U);
 }
 
 /* Executa um novo binário no processo atual (execve), substituindo a imagem de memória e os registradores */
@@ -744,11 +762,12 @@ int sched_exec_current_address_space(
     const char *name,
     uintptr_t entry,
     uintptr_t user_stack_top,
-    uint32_t cr3,
+    vmm_space_t space,
     registers_t *regs
 ) {
+    const uint32_t irq = irq_save_disable();
     process_t *process;
-    uint32_t old_cr3;
+    vmm_space_t old_space;
 
     if (current == 0 ||
         current == &idle_task ||
@@ -756,21 +775,23 @@ int sched_exec_current_address_space(
         regs == 0 ||
         entry == 0U ||
         user_stack_top == 0U ||
-        cr3 == 0U ||
-        cr3 == vmm_kernel_cr3()) {
+        !vmm_space_is_private(space)) {
+        irq_restore(irq);
         return -1;
     }
 
     process = current->process;
-    old_cr3 = process->cr3;
+    old_space = process->address_space;
 
-    if (old_cr3 == 0U ||
-        old_cr3 == vmm_kernel_cr3() ||
-        old_cr3 == cr3) {
+    if (!vmm_space_is_private(old_space) ||
+        old_space != vmm_current_space() ||
+        old_space == space ||
+        sched_space_attached(space)) {
+        irq_restore(irq);
         return -2;
     }
 
-    process->cr3 = cr3;
+    process->address_space = space;
     process->name = name;
     process->exit_code = 0;
     process->exited = 0U;
@@ -800,9 +821,10 @@ int sched_exec_current_address_space(
     current->context = regs;
 
     fpu_reset_task(current);
-    vmm_switch_address_space(cr3);
-    vmm_destroy_address_space(old_cr3);
-
+    vmm_switch_address_space(space);
+    vmm_destroy_address_space(old_space);
+    KASSERT(vmm_current_space() == space);
+    irq_restore(irq);
     return 0;
 }
 
@@ -812,29 +834,29 @@ int sched_create_user_task(
     void (*entry)(void),
     uintptr_t user_stack_top
 ) {
-    uint32_t cr3;
+    vmm_space_t space;
     int pid;
 
     if (entry == 0 || user_stack_top == 0U) {
         return -1;
     }
 
-    cr3 = vmm_create_address_space();
-    if (cr3 == 0U) {
+    space = vmm_create_address_space();
+    if (space == VMM_SPACE_NONE) {
         return -4;
     }
 
     if (vmm_clone_user_range(
-            cr3,
+            space,
             (uintptr_t)&_user_text_start,
             (uintptr_t)&_user_text_end,
             VMM_PAGE_USER) != 0 ||
         vmm_clone_user_range(
-            cr3,
+            space,
             (uintptr_t)&_user_data_start,
             (uintptr_t)&_user_data_end,
             VMM_PAGE_USER | VMM_PAGE_RW) != 0) {
-        vmm_destroy_address_space(cr3);
+        vmm_destroy_address_space(space);
         return -5;
     }
 
@@ -842,11 +864,11 @@ int sched_create_user_task(
         name,
         (uintptr_t)entry,
         user_stack_top,
-        cr3
+        space
     );
 
     if (pid < 0) {
-        vmm_destroy_address_space(cr3);
+        vmm_destroy_address_space(space);
         return -6;
     }
 
