@@ -226,3 +226,6 @@ const char *elf32_status_string(int status);
 
 /* Idle-only PMM/heap exhaustion diagnostic for the RAMFS hello fixture. */
 int elf32_test_oom(fs_node_t *node);
+
+/* Idle-only ELF stack/guard collision and cleanup diagnostic. */
+int elf32_test_stack_guard(fs_node_t *node);

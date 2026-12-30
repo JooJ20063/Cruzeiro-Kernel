@@ -271,3 +271,13 @@ void shell_cmd_elfoom(void)
         vga_puts("elfoom: skipped (test state or insufficient resources)\n");
     }
 }
+
+void shell_cmd_elfguard(void)
+{
+    fs_node_t *node = vfs_resolve("/bin/hello");
+    if (elf32_test_stack_guard(node) == 0) {
+        vga_puts("elfguard: BOUNDARY COLLISION STACK GUARD RELEASE OK\n");
+    } else {
+        klog_warn("elfguard: skipped (test state or insufficient resources)");
+    }
+}

@@ -54,6 +54,7 @@ static const shell_exact_command_t shell_exact_commands[] = {
     { "vmmtlb", shell_cmd_vmmtlb },
     { "vmmprot", shell_cmd_vmmprot },
     { "elfoom", shell_cmd_elfoom },
+    { "elfguard", shell_cmd_elfguard },
     { "ring3test", shell_cmd_ring3test },
     { "ring3fault", shell_cmd_ring3fault },
     { "ring3prot", shell_cmd_ring3prot },
@@ -84,7 +85,7 @@ void shell_run_command(const char *cmd) {
     }
 
     if (shell_str_eq(cmd, "help")) {
-        vga_puts("cmds: help clear ticks task ps pmm vmm tmptest vmmtrans vmmlife vmmown vmmclone vmmtlb vmmprot mounttest devtest ttytest stdiotest ttyblocktest ttyfgtest ttycantest ttyfocus wp nullguard pfault kmalloc kfree krealloc kslots kheap kheapcheck ls mkdir cat touch echo elftest elfloadtest elfoom elfrun panic shutdown arch virt mapped unmap schedtest tss syscalltest ring3test ring3fault ring3prot ring3ud ring3gp ring3as lastexit waittest\n");
+        vga_puts("cmds: help clear ticks task ps pmm vmm tmptest vmmtrans vmmlife vmmown vmmclone vmmtlb vmmprot mounttest devtest ttytest stdiotest ttyblocktest ttyfgtest ttycantest ttyfocus wp nullguard pfault kmalloc kfree krealloc kslots kheap kheapcheck ls mkdir cat touch echo elftest elfloadtest elfoom elfguard elfrun panic shutdown arch virt mapped unmap schedtest tss syscalltest ring3test ring3fault ring3prot ring3ud ring3gp ring3as lastexit waittest\n");
         vga_puts("write: echo <texto> > <arquivo> | cat > <arquivo> <texto>\n");
         vga_puts("panic modes: panic int3 | panic ud2 | panic div0(disabled) | panic null | panic int <n>\n");
         vga_puts("vmm dbg: virt <hex> | mapped <hex> | unmap <hex>\n");

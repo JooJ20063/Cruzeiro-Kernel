@@ -31,7 +31,7 @@ Privileged physical copy operations and explicit supervisor map operations
 remain trusted mechanisms. These checks are not a defense against arbitrary
 Ring 0 code. The current kernel stack does not have a dedicated unmapped guard
 page; the older `pfault stack` recursion is not a safe guard-page test.
-The ELF stack guard and segment conflicts require separate validation.
+The ELF startup stack has its own guard, described below.
 
 ## QEMU acceptance (M4.1)
 
@@ -60,6 +60,45 @@ The ELF stack guard and segment conflicts require separate validation.
    read-only write and 0x2 for the null write. An unexpected successful
    access triggers an explicit kernel panic instead. Exit QEMU
    (Ctrl+A, X in serial mode) and reboot between these tests.
+
+## ELF stack guard (M4.2)
+
+The stack still contains four 4 KiB user-writable pages, or 16 KiB:
+`[0xFF7FC000, 0xFF800000)`. The page immediately below them,
+`[0xFF7FB000, 0xFF7FC000)`, is reserved by the ELF loader and must
+remain absent. The guard consumes no data frame. The PT_LOAD byte range,
+rounded up to pages, must end at or before the guard's start.
+Both inspection and actual loading enforce the same rule. A conflict
+returns `ELF32_ERR_STACK_CONFLICT` before publishing an address space
+or process; `execve` returns its existing ENOEXEC mapping without
+replacing the running image.
+
+Stack setup separately preflights all five pages to reject existing mappings,
+even if a conflict occurs at the last stack page. OOM midway through
+stack setup still rolls back through destruction of the unpublished image.
+
+Acceptance in QEMU:
+- `pmm`, `elfguard`, `elfoom`, `pmm`: expect
+  `elfguard: BOUNDARY COLLISION STACK GUARD RELEASE OK`,
+  unchanged PMM count and the existing ELF OOM success. The synthetic
+  fixture checks five overlapping ranges, an adjacent legal segment,
+  a mapping injected into the guard, and a mapping injected into the
+  final stack page. It verifies correct permissions, cleanup and
+  unchanged PID output on rejected spawn.
+- `elfrun /bin/stackprobe`: real Ring 3 write/read to the lowest mapped
+  stack page and a write to ELF data must succeed; expect
+  `stackprobe: bottom RW OK; touching guard` and #PF at
+  `0xFF7FBFFC` with error 0x6.
+- `waittest` must return -14 (unsigned display 4294967282), not 99.
+  `vmm`, `pmm`, `kheapcheck`, then repeat to confirm no incremental leaks.
+- Regressions: `elfrun /bin/execprobe`, `ring3as`, `ring3test`;
+  collect completed children.
+
+A single guard page detects contiguous stack growth into it, not arbitrary
+jumps over the guard. The legacy linked Ring 3 template stack and Ring 0
+stacks are separate mechanisms; this milestone does not claim guard
+coverage for those. A future user heap/mmap API must respect the same
+reservation.
 
 ## Timer Hardening
 

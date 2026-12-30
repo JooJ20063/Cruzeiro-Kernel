@@ -10,6 +10,13 @@
 #define ELF32_ADDR_MAX 0xFFFFFFFFU
 #define ELF32_USER_STACK_PAGES 4U
 #define ELF32_USER_STACK_TOP VMM_USER_MAX_ADDR
+#define ELF32_USER_STACK_BOTTOM \
+    (ELF32_USER_STACK_TOP - ELF32_USER_STACK_PAGES * VMM_PAGE_SIZE)
+#define ELF32_USER_STACK_GUARD (ELF32_USER_STACK_BOTTOM - VMM_PAGE_SIZE)
+
+_Static_assert(ELF32_USER_STACK_GUARD >= VMM_USER_MIN_ADDR &&
+               ELF32_USER_STACK_TOP % VMM_PAGE_SIZE == 0U,
+               "ELF stack and guard must fit in the user address range");
 
 /* Validação em tempo de compilação do tamanho dos cabeçalhos da especificação ELF32 */
 _Static_assert(sizeof(elf32_ehdr_t) == 52U, "ELF32 header size mismatch");
@@ -146,6 +153,11 @@ static int elf32_validate_user_load_range(
         page_end > VMM_USER_MAX_ADDR ||
         page_start >= page_end) {
         return ELF32_ERR_SEGMENT_USER_RANGE;
+    }
+
+    /* PT_LOAD may end at, but never overlap, the reserved guard + stack. */
+    if (page_end > ELF32_USER_STACK_GUARD) {
+        return ELF32_ERR_STACK_CONFLICT;
     }
 
     if (page_start_out != 0) {
@@ -596,6 +608,11 @@ int elf32_validate_program_headers(
                 continue;
             }
 
+            status = elf32_validate_user_load_range(&program_header, 0, 0);
+            if (status != ELF32_OK) {
+                return status;
+            }
+
             if (image.load_segment_count == 0U ||
                 program_header.p_vaddr < image.lowest_vaddr) {
                 image.lowest_vaddr = program_header.p_vaddr;
@@ -670,36 +687,6 @@ int elf32_load_image(
     status = elf32_inspect(node, &header, &image);
     if (status != ELF32_OK) {
         return status;
-    }
-
-    for (uint32_t i = 0U;
-         i < (uint32_t)header.e_phnum;
-         ++i) {
-        elf32_phdr_t program_header;
-
-        status = elf32_read_program_header_unchecked(
-            node,
-            &header,
-            i,
-            &program_header
-        );
-        if (status != ELF32_OK) {
-            return status;
-        }
-
-        if (program_header.p_type != ELF32_PT_LOAD ||
-            program_header.p_memsz == 0U) {
-            continue;
-        }
-
-        status = elf32_validate_user_load_range(
-            &program_header,
-            0,
-            0
-        );
-        if (status != ELF32_OK) {
-            return status;
-        }
     }
 
     loaded.address_space = vmm_create_address_space();
@@ -876,24 +863,28 @@ static int elf32_map_user_stack(
     vmm_space_t space,
     uintptr_t *stack_top_out
 ) {
-    uintptr_t stack_top = ELF32_USER_STACK_TOP;
-    uintptr_t stack_bottom =
-        stack_top -
-        (ELF32_USER_STACK_PAGES * VMM_PAGE_SIZE);
+    const uintptr_t stack_top = ELF32_USER_STACK_TOP;
+    const uintptr_t stack_bottom = ELF32_USER_STACK_BOTTOM;
+    const uintptr_t guard = ELF32_USER_STACK_GUARD;
 
-    if (stack_bottom < VMM_USER_MIN_ADDR ||
-        stack_top > VMM_USER_MAX_ADDR) {
+    if (!vmm_space_is_private(space)) {
         return ELF32_ERR_STACK_MAP;
+    }
+
+    /* Preflight the entire reserved interval, including the unmapped guard.
+     * A collision at the last page must not leave earlier stack pages mapped. */
+    for (uintptr_t addr = guard; addr < stack_top; addr += VMM_PAGE_SIZE) {
+        uint32_t flags = 0U;
+        if (vmm_get_page_flags_address_space(space, addr, &flags) == 0 ||
+            vmm_translate_address_space(space, addr) != 0U) {
+            return ELF32_ERR_STACK_CONFLICT;
+        }
     }
 
     for (uintptr_t addr = stack_bottom;
          addr < stack_top;
          addr += VMM_PAGE_SIZE) {
         uint32_t frame;
-
-        if (vmm_translate_address_space(space, addr) != 0U) {
-            return ELF32_ERR_STACK_CONFLICT;
-        }
 
         frame = pmm_alloc_frame();
         if (frame == 0U) {
@@ -912,6 +903,9 @@ static int elf32_map_user_stack(
         }
     }
 
+    uint32_t guard_flags = 0U;
+    KASSERT(vmm_get_page_flags_address_space(space, guard, &guard_flags) != 0);
+    KASSERT(vmm_translate_address_space(space, guard) == 0U);
     if (stack_top_out != 0) {
         *stack_top_out = stack_top;
     }
@@ -960,9 +954,7 @@ static int elf32_build_initial_stack(
         return status;
     }
 
-    stack_bottom =
-        stack_top -
-        (ELF32_USER_STACK_PAGES * VMM_PAGE_SIZE);
+    stack_bottom = ELF32_USER_STACK_BOTTOM;
     sp = stack_top;
 
     /* Escreve os bytes das strings de variáveis de ambiente */
@@ -1268,7 +1260,7 @@ const char *elf32_status_string(int status) {
         case ELF32_ERR_PAGE_FLAGS:
             return "failed to inspect or update ELF page flags";
         case ELF32_ERR_STACK_CONFLICT:
-            return "userspace stack conflicts with existing mapping";
+            return "load or mapping conflicts with reserved stack/guard";
         case ELF32_ERR_STACK_MAP:
             return "failed to map userspace stack";
         case ELF32_ERR_TASK_CREATE:
@@ -1390,6 +1382,158 @@ cleanup:
     KASSERT(kmalloc_bytes_used() == heap_used);
     KASSERT(kmalloc_bytes_mapped() == heap_mapped);
     KASSERT(kheap_check());
+    irq_guard_leave(irq);
+    return status;
+}
+
+/* Minimal RAM-backed ELF; no edits to actual files or processes. */
+typedef struct {
+    elf32_ehdr_t header;
+    elf32_phdr_t load;
+} elf32_guard_fixture_t;
+
+_Static_assert(sizeof(elf32_guard_fixture_t) == 84U,
+    "Guard fixture must have a contiguous ELF header and program header");
+
+static uint32_t elf32_guard_fixture_read(fs_node_t *node, uint32_t offset,
+                                        uint32_t size, uint8_t *buffer)
+{
+    if (offset > node->size || size > node->size - offset) return 0U;
+    const uint8_t *bytes = (const uint8_t *)node->device;
+    for (uint32_t i = 0U; i < size; ++i) buffer[i] = bytes[offset + i];
+    return size;
+}
+
+int elf32_test_stack_guard(fs_node_t *node)
+{
+    const uintptr_t irq = irq_guard_enter();
+    if (node == 0 || !vmm_is_enabled() || !vmm_temp_window_is_ready() ||
+        vmm_current_space() != vmm_kernel_space() ||
+        vmm_address_space_count() != 0U ||
+        sched_task_count() != 1U || sched_current_pid() != 0U) {
+        irq_guard_leave(irq);
+        return -1;
+    }
+
+    const uint32_t initial = pmm_free_frame_count();
+    elf32_loaded_image_t image = {0};
+    uint32_t held = 0U;
+    int status = -1;
+
+    elf32_guard_fixture_t fixture = {0};
+    fixture.header.e_ident[ELF32_EI_MAG0] = ELF32_MAG0;
+    fixture.header.e_ident[ELF32_EI_MAG1] = ELF32_MAG1;
+    fixture.header.e_ident[ELF32_EI_MAG2] = ELF32_MAG2;
+    fixture.header.e_ident[ELF32_EI_MAG3] = ELF32_MAG3;
+    fixture.header.e_ident[ELF32_EI_CLASS] = ELF32_CLASS_32;
+    fixture.header.e_ident[ELF32_EI_DATA] = ELF32_DATA_LSB;
+    fixture.header.e_ident[ELF32_EI_VERSION] = ELF32_VERSION_CURRENT;
+    fixture.header.e_type = ELF32_ET_EXEC;
+    fixture.header.e_machine = ELF32_EM_386;
+    fixture.header.e_version = ELF32_VERSION_CURRENT;
+    fixture.header.e_ehsize = sizeof(elf32_ehdr_t);
+    fixture.header.e_phoff = sizeof(elf32_ehdr_t);
+    fixture.header.e_phentsize = sizeof(elf32_phdr_t);
+    fixture.header.e_phnum = 1U;
+    fixture.load.p_type = ELF32_PT_LOAD;
+    fixture.load.p_flags = ELF32_PF_R | ELF32_PF_X;
+    fixture.load.p_align = 1U;
+    fs_node_t synthetic = {0};
+    synthetic.flags = FS_FILE;
+    synthetic.size = sizeof(fixture);
+    synthetic.device = &fixture;
+    synthetic.read = elf32_guard_fixture_read;
+
+    /* Test byte-exact and rounded page boundaries in the public loader. */
+    const struct {
+        uint32_t va;
+        uint32_t size;
+    } conflicts[] = {
+        { ELF32_USER_STACK_GUARD - 1U, 2U },
+        { ELF32_USER_STACK_GUARD, 1U },
+        { ELF32_USER_STACK_GUARD + VMM_PAGE_SIZE - 1U, 1U },
+        { ELF32_USER_STACK_BOTTOM, 1U },
+        { ELF32_USER_STACK_TOP - 1U, 1U }
+    };
+
+    for (uint32_t i = 0U; i < sizeof(conflicts) / sizeof(conflicts[0]); ++i) {
+        fixture.header.e_entry = conflicts[i].va;
+        fixture.load.p_vaddr = conflicts[i].va;
+        fixture.load.p_memsz = conflicts[i].size;
+        int result = elf32_load_image(&synthetic, &image);
+        KASSERT(result == ELF32_ERR_STACK_CONFLICT);
+        KASSERT(image.address_space == VMM_SPACE_NONE && image.entry == 0U);
+        uint32_t pid = 0xFFFFFFFFU;
+        result = elf32_spawn(&synthetic, &pid);
+        KASSERT(result == ELF32_ERR_STACK_CONFLICT && pid == 0xFFFFFFFFU);
+        KASSERT(pmm_free_frame_count() == initial && vmm_address_space_count() == 0U);
+        KASSERT(sched_task_count() == 1U);
+    }
+
+    /* Adjacent segment ending exactly at the guard is legal. */
+    fixture.header.e_entry = ELF32_USER_STACK_GUARD - 1U;
+    fixture.load.p_vaddr = fixture.header.e_entry;
+    fixture.load.p_memsz = 1U;
+    int result = elf32_load_image(&synthetic, &image);
+    if (result != ELF32_OK) goto cleanup;
+    KASSERT(image.highest_vaddr == ELF32_USER_STACK_GUARD);
+    uintptr_t top = 0U;
+    result = elf32_map_user_stack(image.address_space, &top);
+    if (result != ELF32_OK) goto cleanup;
+    KASSERT(top == ELF32_USER_STACK_TOP);
+    uint32_t flags = 0U;
+    KASSERT(vmm_get_page_flags_address_space(image.address_space,
+            ELF32_USER_STACK_GUARD, &flags) != 0);
+    for (uintptr_t va = ELF32_USER_STACK_BOTTOM; va < top; va += VMM_PAGE_SIZE) {
+        uintptr_t phys = vmm_translate_address_space(image.address_space, va);
+        KASSERT(phys != 0U && pmm_is_user_frame((uint32_t)phys));
+        result = vmm_get_page_flags_address_space(image.address_space, va, &flags);
+        KASSERT(result == 0 && flags == (VMM_PAGE_PRESENT | VMM_PAGE_USER | VMM_PAGE_RW));
+    }
+    elf32_unload_image(&image);
+    KASSERT(pmm_free_frame_count() == initial);
+
+    /* Independently inject a mapping at the guard or the last stack page
+     * into an otherwise valid image. Preflight must reject before allocation. */
+    const uintptr_t occupied[] = { ELF32_USER_STACK_GUARD,
+                                   ELF32_USER_STACK_TOP - VMM_PAGE_SIZE };
+    for (uint32_t i = 0U; i < sizeof(occupied) / sizeof(occupied[0]); ++i) {
+        result = elf32_load_image(node, &image);
+        if (result != ELF32_OK) goto cleanup;
+        held = pmm_alloc_frame();
+        if (held == 0U) goto cleanup;
+        result = vmm_map_user_page(image.address_space, occupied[i], held, VMM_PAGE_RW);
+        if (result != 0) goto cleanup;
+        held = 0U; /* Private address space owns this frame. */
+        uint32_t before = pmm_free_frame_count();
+        top = 1U;
+        result = elf32_map_user_stack(image.address_space, &top);
+        KASSERT(result == ELF32_ERR_STACK_CONFLICT && top == 1U);
+        KASSERT(pmm_free_frame_count() == before);
+        KASSERT(vmm_translate_address_space(image.address_space,
+                ELF32_USER_STACK_BOTTOM) == 0U);
+        elf32_unload_image(&image);
+        KASSERT(pmm_free_frame_count() == initial);
+    }
+
+    /* Validate actual startup stack construction for the shipped fixture. */
+    result = elf32_load_image(node, &image);
+    if (result != ELF32_OK) goto cleanup;
+    const char *argv[] = {"hello", "guard-test"};
+    uintptr_t sp = 0U;
+    result = elf32_build_initial_stack(image.address_space, argv, 2U, 0, 0U, &sp);
+    if (result != ELF32_OK) goto cleanup;
+    KASSERT(sp >= ELF32_USER_STACK_BOTTOM && sp < ELF32_USER_STACK_TOP);
+    KASSERT(vmm_translate_address_space(image.address_space,
+            ELF32_USER_STACK_GUARD) == 0U);
+    status = 0;
+
+cleanup:
+    if (held != 0U) pmm_free_frame(held);
+    elf32_unload_image(&image);
+    KASSERT(pmm_free_frame_count() == initial);
+    KASSERT(vmm_address_space_count() == 0U);
+    KASSERT(sched_task_count() == 1U && vmm_current_space() == vmm_kernel_space());
     irq_guard_leave(irq);
     return status;
 }
