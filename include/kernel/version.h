@@ -14,6 +14,8 @@
 #define CZK_SHORT_NAME "CZK"
 #if defined(__riscv) && __riscv_xlen == 64
 #define CZK_ARCH "riscv64"
+#elif defined(__aarch64__)
+#define CZK_ARCH "aarch64"
 #else
 #define CZK_ARCH "x86"
 #endif

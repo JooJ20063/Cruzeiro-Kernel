@@ -108,3 +108,22 @@ jobs:
         run: |
           make ARCH=riscv64 check
           make -j4 ARCH=riscv64 test
+
+  aarch64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install AArch64 cross compiler and QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu qemu-system-arm
+
+      - name: Boot AArch64 on virt and verify exception handling
+        run: |
+          make ARCH=aarch64 check
+          make -j4 ARCH=aarch64 test

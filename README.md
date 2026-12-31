@@ -8,6 +8,7 @@ The project is written mainly in **C and Assembly**.
 
 - **CZK_x86** — 32-bit x86 kernel and current supported development target.
 - **CZK_riscv64** — experimental [QEMU virt boot](#risc-v-boot-and-memory-rv0rv1rv2).
+- **CZK_aarch64** — experimental [EL1 boot on QEMU virt](docs/AARCH64.md).
 - **CZK_x86-64** — experimental source tree, currently frozen while the process model, ABI and userspace architecture are stabilized on x86.
 
 ## RISC-V boot and memory (RV0/RV1/RV2)
@@ -32,6 +33,22 @@ physical frame allocator twice (RV2) before powering off via SBI. No ISO or
 GRUB is required. Use `make ARCH=riscv64 RV_RAM=256M run-serial` to vary
 the default of 128 MiB. The [RV64 tests](docs/RISCV64.md) cover synthetic
 device trees and four RAM sizes in QEMU.
+
+## AArch64 boot (A0)
+
+The experimental **CZK_aarch64** target boots an ELF on QEMU `virt`
+(Cortex-A53, one CPU). No GRUB, firmware image or initrd is required.
+
+```bash
+sudo apt-get install --no-remove --no-install-recommends build-essential gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu qemu-system-arm
+make ARCH=aarch64 check
+make -j4 ARCH=aarch64 test
+make ARCH=aarch64 run-serial
+```
+
+The expected final line is `A0: EL1 STACK BSS DTB UART TRAP OK`.
+QEMU then powers off. See [A0](docs/AARCH64.md) for the boot contract,
+toolchain options and negative exception test.
 
 ## Current Status
 
