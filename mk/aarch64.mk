@@ -49,7 +49,7 @@ run run-serial: $(A64_ELF)
 
 HOSTCC ?= cc
 PL011_TEST := $(A64_DIR)/test-pl011
-$(PL011_TEST): tests/drivers/pl011.c drivers/console/pl011.c include/kernel/pl011.h mk/aarch64.mk | build-banner
+$(PL011_TEST): tests/drivers/pl011.c drivers/console/pl011.c include/driver/console/pl011.h mk/aarch64.mk | build-banner
 	$(Q)mkdir -p $(dir $@)
 	$(call step,HOSTCC,$@) $(HOSTCC) -std=c11 -O2 -Wall -Wextra -Werror -Iinclude $(filter %.c,$^) -o $@
 

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <assert.h>
-#include <kernel/pl011.h>
+#include <driver/console/pl011.h>
 
 int main(void) {
     /* Two independent MMIO windows. FR at +0x18: TXFE set, TXFF clear. */

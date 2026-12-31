@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <arch/boot.h>
-#include <kernel/pl011.h>
+#include <driver/console/pl011.h>
 
 /* Early console on QEMU virt, before device discovery or the MMU. */
 #define VIRT_PL011_BASE 0x09000000UL

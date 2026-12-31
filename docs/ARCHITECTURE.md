@@ -1098,6 +1098,11 @@ For each change, ask **what would make this code change?**
 | A peripheral | `drivers/<subsystem>/` | Register offsets, access widths, FIFO status and character transmission |
 | The presentation of diagnostics | Console or logging code above the driver | Number formatting, prefixes and shell messages |
 
+Put driver interfaces used outside their implementation in `include/driver/<subsystem>/`.
+For example, `drivers/console/pl011.c`, the board and the host test all include
+`<driver/console/pl011.h>`. Keep private headers beside the driver. Reserve
+`include/kernel/` for kernel interfaces, not peripheral-specific headers.
+
 Keep the kernel version common to all targets. Where a diagnostic shell exists, preserve its prompt, command syntax, help format and error messages. Expose only commands the target supports.
 
 ### 38.2 Boot and assembly
@@ -1118,6 +1123,7 @@ A new board needs its own integration and validation. Reuse the peripheral drive
 ### 38.4 Before merging a port or driver change
 
 - [ ] Can a different board supply its own resources without editing generic peripheral code?
+- [ ] Are driver headers in the driver namespace or private to the driver, with matching build dependencies?
 - [ ] Does each assembly file need its chosen suffix? Are boot probes separate from normal startup?
 - [ ] Does the port document its tested board, boot assumptions and unsupported features?
 - [ ] Do tests check the expected serial output and a failure path, rather than QEMU exit alone?

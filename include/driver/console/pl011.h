@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#ifndef KERNEL_PL011_H
-#define KERNEL_PL011_H
+#ifndef DRIVER_CONSOLE_PL011_H
+#define DRIVER_CONSOLE_PL011_H
 
 #include <stdint.h>
 
