@@ -526,7 +526,7 @@ O kernel inicializa o filesystem em RAM. Isso permite representar arquivos e dir
 ### D09: versão do initrd
 
 No CZK_x86, o primeiro módulo Multiboot2 é obrigatório. O GRUB entrega
-`/boot/initrd-<versão>.tar` (exemplo: `/boot/initrd-0.1.1-dev.tar`).
+`/boot/initrd-<versão>.tar` (exemplo: `/boot/initrd-0.1.1-1.tar`).
 O alvo `make iso` usa `CZK_INITRD_VERSION` de `include/kernel/version.h`
 para nomear o arquivo em `build/` e preencher o caminho do `module2`
 no GRUB. Versões anteriores em disco não entram na ISO. O nome é para
@@ -538,7 +538,7 @@ cópia em memória e exige exatamente um arquivo regular na raiz chamado
 ```text
 CZK-INITRD/1
 arch=x86
-version=0.1.1-dev
+version=0.1.1-1
 ```
 
 O formato, a ordem e os valores são exatos. O limite é de 128 bytes.
@@ -562,7 +562,7 @@ origem da imagem nem verifica assinaturas dos binários.
 
 ```sh
 make iso
-tar -xOf build/initrd-0.1.1-dev.tar initrd.manifest  # exemplo para 0.1.1-dev
+tar -xOf build/initrd-0.1.1-1.tar initrd.manifest  # exemplo para 0.1.1-1
 make -C tests/mm test
 make test-initrd-qemu
 ```
