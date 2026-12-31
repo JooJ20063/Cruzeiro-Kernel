@@ -16,7 +16,13 @@ USER_PROGRAM_OBJS := $(addprefix $(USER_ELF_DIR)/,$(addsuffix .o,$(USER_PROGRAM_
 USER_PROGRAMS := $(addprefix $(USER_ELF_DIR)/,$(USER_PROGRAM_NAMES))
 USER_CRT0_OBJ := $(USER_ELF_DIR)/crt0.o
 INITRD_ROOT := $(BUILD_DIR)/initrd-root
-INITRD_IMAGE := $(BUILD_DIR)/initrd.tar
+# Expand the C macro (including aliases) without duplicating the version.
+# Accept only a single filename-safe token before using it in Make or GRUB.
+INITRD_VERSION := $(shell echo CZK_INITRD_VERSION | \
+	$(HOSTCC) -E -P -x c -include include/kernel/version.h - | \
+	LC_ALL=C sed -n 's/^"\([A-Za-z0-9][A-Za-z0-9._+-]*\)"$$/\1/p')
+INITRD_NAME := initrd-$(INITRD_VERSION).tar
+INITRD_IMAGE := $(BUILD_DIR)/$(INITRD_NAME)
 USER_CPPFLAGS := -Iuapi/include
 USER_CFLAGS := -m32 -ffreestanding -Wall -Wextra -Werror -fno-pic -fno-pie -fno-stack-protector -fno-asynchronous-unwind-tables -fno-unwind-tables
 
@@ -103,6 +109,7 @@ $(BUILD_DIR)/initrd-manifest: tools/initrd_manifest.c include/kernel/initrd.h in
 	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -idirafter include $< -o $@
 
 $(INITRD_IMAGE): $(USER_PROGRAMS) $(BUILD_DIR)/initrd-manifest mk/x86.mk
+	@test "$(words $(INITRD_VERSION))" = 1 || { echo "Invalid CZK_INITRD_VERSION" >&2; exit 1; }
 	rm -rf $(INITRD_ROOT)
 	mkdir -p $(INITRD_ROOT)/bin
 	cp $(USER_PROGRAMS) $(INITRD_ROOT)/bin/

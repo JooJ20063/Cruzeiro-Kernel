@@ -31,6 +31,9 @@ def cases(path):
                    item.isfile() and item.name != MANIFEST]
     if not payload or manifest.count(b"\nversion=") != 1 or b"\narch=x86\n" not in manifest:
         raise RuntimeError("unexpected production initrd")
+    version = manifest.split(b"\nversion=")[1].rstrip(b"\n").decode("ascii")
+    if path.name != f"initrd-{version}.tar":
+        raise RuntimeError(f"{path.name} does not match manifest version {version}")
     entry = (MANIFEST, manifest)
     yield "no-module", None, "missing or invalid module"
     yield "valid", path.read_bytes(), None
@@ -104,8 +107,8 @@ def main():
         for label, data, reason in cases(args.archive):
             module = ""
             if data is not None:
-                (root / "boot/initrd.tar").write_bytes(data)
-                module = "module2 /boot/initrd.tar initrd\n"
+                (root / "boot" / args.archive.name).write_bytes(data)
+                module = f"module2 /boot/{args.archive.name} initrd\n"
             (root / "boot/grub/grub.cfg").write_text(
                 "set timeout=0\nset default=0\nmenuentry 'D09' {\n"
                 "multiboot2 /boot/kernel.bin\n" + module + "boot\n}\n")
