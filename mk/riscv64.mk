@@ -63,12 +63,15 @@ test-riscv64-sanitize: | build-banner
 		$(RV_TEST_SRC) -o $(RV_HOST)-sanitize
 	$(call step,TEST,FDT sanitizers) $(RV_HOST)-sanitize
 
+# timeout runs QEMU in a separate process group. Keep the test UART
+# off the controlling terminal's input so job control cannot stop QEMU.
 test-riscv64-qemu: $(RV_ELF)
 	$(call step,TEST,RV64 boot) set -e; for mib in 64 128 256 512; do \
 		log="$(RV_DIR)/boot-$$mib.log"; \
 		if [ "$$mib" = 128 ]; then log="$(RV_LOG)"; fi; \
-		timeout -k 5s 30s $(call rv_qemu,$${mib}M) >"$$log" 2>&1 || \
-			{ rc=$$?; cat "$$log" >&2; exit $$rc; }; \
+		timeout -k 5s 30s $(call rv_qemu,$${mib}M) </dev/null >"$$log" 2>&1 || \
+			{ rc=$$?; printf 'RV1: QEMU %s MiB failed (exit %s, log: %s)\n' \
+				"$$mib" "$$rc" "$$log" >&2; cat "$$log" >&2; exit $$rc; }; \
 		python3 tests/riscv64/check_map.py "$$log" "$$mib" || \
 			{ cat "$$log" >&2; exit 1; }; \
 	done
