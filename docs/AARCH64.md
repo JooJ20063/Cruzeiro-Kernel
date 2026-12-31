@@ -31,9 +31,11 @@ world and no virtualization extensions.
    stack and installs VBAR_EL1. It poisons a BSS witness and clears the BSS
    in 16-byte chunks. The linker checks the entry, stack and vector layout.
 3. `boot/main.c` checks the handoff, DTB header and shared libk routines.
-   `drivers/pl011.c` polls the first PL011 at 0x09000000. This early UART
-   address and the PSCI HVC conduit are assumptions of the tested board,
-   not portable AArch64 constants. Future boards need device discovery.
+   `arch/aarch64/boot/console.c` formats text and hexadecimal values.
+   `arch/aarch64/platform/virt.c` selects the first UART at 0x09000000.
+   `drivers/console/pl011.c` polls the transmit FIFO and writes one byte
+   using the supplied MMIO base. The base and the PSCI HVC conduit are
+   properties of this QEMU board, not AArch64 requirements.
 4. `trap/vectors.s` provides 16 slots at 128-byte intervals. Only the EL1h
    synchronous slot can resume, and only for BRK #0xa0 at the expected PC.
    It advances ELR_EL1 by four bytes and returns with ERET. This is a
@@ -46,7 +48,9 @@ world and no virtualization extensions.
 
 ## Regression
 
-`make ARCH=aarch64 test` boots the normal ELF with 64, 128, 256 and
+`make ARCH=aarch64 test` includes a host test of the PL011 driver with two
+independent simulated register windows (`make ARCH=aarch64 test-pl011`).
+The QEMU suite boots the normal ELF with 64, 128, 256 and
 512 MiB of RAM. A separate ELF replaces only the probe with BRK #0xa1.
 The latter must print the unexpected-exception diagnostic with syndrome
 0xF20000A1 instead of the success marker. Each run has a timeout and

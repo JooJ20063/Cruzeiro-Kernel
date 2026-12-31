@@ -10,7 +10,8 @@ A64_FLAGS := -march=armv8-a -mgeneral-regs-only -mstrict-align -ffreestanding \
              -fno-pie -fno-stack-protector -std=c11 -O2 -Wall -Wextra -Werror \
              -Iarch/aarch64/include -Iinclude -Ilibk/include
 A64_C := arch/aarch64/boot/main.c arch/aarch64/boot/dtb.c arch/aarch64/boot/power.c \
-         arch/aarch64/drivers/pl011.c arch/aarch64/trap/exception.c libk/memory.c
+         arch/aarch64/boot/console.c arch/aarch64/platform/virt.c arch/aarch64/trap/exception.c \
+         drivers/console/pl011.c libk/memory.c
 A64_ASM := arch/aarch64/boot/boot.s arch/aarch64/trap/vectors.s arch/aarch64/trap/probe.s
 A64_OBJS := $(addprefix $(A64_DIR)/,$(A64_ASM:.s=.o) $(A64_C:.c=.o))
 A64_QEMU := $(QEMU_AARCH64) -machine virt,secure=off,virtualization=off -accel tcg \
@@ -46,7 +47,17 @@ size: $(A64_ELF)
 run run-serial: $(A64_ELF)
 	$(call step,QEMU,virt / Cortex-A53) $(A64_QEMU) -m $(ARM_RAM) -kernel $<
 
-test: test-aarch64-qemu
+HOSTCC ?= cc
+PL011_TEST := $(A64_DIR)/test-pl011
+$(PL011_TEST): tests/drivers/pl011.c drivers/console/pl011.c include/kernel/pl011.h mk/aarch64.mk | build-banner
+	$(Q)mkdir -p $(dir $@)
+	$(call step,HOSTCC,$@) $(HOSTCC) -std=c11 -O2 -Wall -Wextra -Werror -Iinclude $(filter %.c,$^) -o $@
+
+.PHONY: test-pl011
+test-pl011: $(PL011_TEST)
+	$(call step,TEST,PL011 / host) timeout 5s $<
+
+test: test-pl011 test-aarch64-qemu
 test-aarch64-qemu: $(A64_ELF) $(A64_BAD)
 	$(call step,TEST,AArch64 boot) sh tests/aarch64/boot.sh $(A64_DIR) \
 		"$$(sed -n 's/^#define CZK_VERSION "\(.*\)"$$/\1/p' include/kernel/version.h)" $(A64_QEMU)

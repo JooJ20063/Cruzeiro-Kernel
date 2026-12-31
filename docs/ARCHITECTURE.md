@@ -1111,7 +1111,7 @@ Keep the kernel version common to all targets. Where a diagnostic shell exists, 
 
 For a test target, start with the smallest console that can report boot failures. Poll the transmitter; do not require a heap, scheduler, IRQ subsystem or full TTY to print a diagnostic.
 
-For example, on the A0 QEMU `virt` target, **the board chooses `0x09000000`; the PL011 driver knows how to send a byte**. The intended home for that driver is `drivers/console/pl011.c`, alongside `serial_16550.c` and `vga_text.c`. Keep hexadecimal formatting out of the UART driver.
+For example, on the A0 QEMU `virt` target, **the board chooses `0x09000000`; the PL011 driver knows how to send a byte**. The driver lives in `drivers/console/pl011.c`, alongside `serial_16550.c` and `vga_text.c`. Keep hexadecimal formatting out of the UART driver.
 
 A new board needs its own integration and validation. Reuse the peripheral driver when its register interface is compatible. Isolate actual hardware differences in a variant or a separate driver. Do not build a device framework for hypothetical boards.
 

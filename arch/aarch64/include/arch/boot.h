@@ -4,6 +4,7 @@
 
 #include <stdint.h>
 
+void a64_console_putc(char ch);
 void a64_print(const char *text);
 void a64_hex(uint64_t value);
 uint32_t a64_dtb_size(void);
