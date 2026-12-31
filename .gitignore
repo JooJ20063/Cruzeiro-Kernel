@@ -19,3 +19,4 @@ iso/
 *.py
 !tests/mm/qemu_serial.py
 !tests/boot/initrd_qemu.py
+!tests/riscv64/check_map.py
