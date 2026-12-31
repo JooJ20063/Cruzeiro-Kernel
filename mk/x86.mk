@@ -82,39 +82,41 @@ ASM_OBJS := $(addprefix $(BUILD_DIR)/,$(ASM_SRCS:.s=.o))
 OBJS := $(C_OBJS) $(ASM_OBJS)
 DEPS := $(C_OBJS:.o=.d)
 
+.SECONDARY: $(USER_PROGRAM_OBJS)
+
 $(KERNEL_X86): $(OBJS) arch/x86/linker.ld
-	$(LD) $(LDFLAGS) -o $@ $(OBJS)
+	$(call step,LD,$@) $(LD) $(LDFLAGS) -o $@ $(OBJS)
 
-$(BUILD_DIR)/%.o: %.c
-	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPFLAGS) -MF $(@:.o=.d) -MT $@ -c $< -o $@
+$(BUILD_DIR)/%.o: %.c | build-banner
+	$(Q)mkdir -p $(dir $@)
+	$(call step,CC,$<) $(CC) $(CPPFLAGS) $(CFLAGS) $(DEPFLAGS) -MF $(@:.o=.d) -MT $@ -c $< -o $@
 
-$(BUILD_DIR)/%.o: %.s
-	@mkdir -p $(dir $@)
-	$(AS) $(ASFLAGS) $< -o $@
+$(BUILD_DIR)/%.o: %.s | build-banner
+	$(Q)mkdir -p $(dir $@)
+	$(call step,AS,$<) $(AS) $(ASFLAGS) $< -o $@
 
-$(USER_CRT0_OBJ): tests/elf/crt0.s
-	@mkdir -p $(dir $@)
-	$(AS) $(ASFLAGS) $< -o $@
+$(USER_CRT0_OBJ): tests/elf/crt0.s | build-banner
+	$(Q)mkdir -p $(dir $@)
+	$(call step,AS,$<) $(AS) $(ASFLAGS) $< -o $@
 
-$(USER_ELF_DIR)/%.o: tests/elf/%.c
-	@mkdir -p $(dir $@)
-	$(CC) $(USER_CPPFLAGS) $(USER_CFLAGS) -c $< -o $@
+$(USER_ELF_DIR)/%.o: tests/elf/%.c | build-banner
+	$(Q)mkdir -p $(dir $@)
+	$(call step,CC,$<) $(CC) $(USER_CPPFLAGS) $(USER_CFLAGS) -c $< -o $@
 
 $(USER_ELF_DIR)/%: $(USER_ELF_DIR)/%.o $(USER_CRT0_OBJ) tests/elf/user.ld
-	$(LD) -m elf_i386 -T tests/elf/user.ld -o $@ $(USER_CRT0_OBJ) $<
+	$(call step,USER,bin/$(@F)) $(LD) -m elf_i386 -T tests/elf/user.ld -o $@ $(USER_CRT0_OBJ) $<
 
-$(BUILD_DIR)/initrd-manifest: tools/initrd_manifest.c include/kernel/initrd.h include/kernel/version.h
-	@mkdir -p $(dir $@)
-	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -idirafter include $< -o $@
+$(BUILD_DIR)/initrd-manifest: tools/initrd_manifest.c include/kernel/initrd.h include/kernel/version.h | build-banner
+	$(Q)mkdir -p $(dir $@)
+	$(call step,HOSTCC,$<) $(HOSTCC) -std=c11 -Wall -Wextra -Werror -idirafter include $< -o $@
 
 $(INITRD_IMAGE): $(USER_PROGRAMS) $(BUILD_DIR)/initrd-manifest mk/x86.mk
-	@test "$(words $(INITRD_VERSION))" = 1 || { echo "Invalid CZK_INITRD_VERSION" >&2; exit 1; }
-	rm -rf $(INITRD_ROOT)
-	mkdir -p $(INITRD_ROOT)/bin
-	cp $(USER_PROGRAMS) $(INITRD_ROOT)/bin/
-	$(BUILD_DIR)/initrd-manifest > $(INITRD_ROOT)/initrd.manifest
-	tar --format=ustar -C $(INITRD_ROOT) -cf $@.tmp initrd.manifest $(addprefix bin/,$(USER_PROGRAM_NAMES))
-	mv $@.tmp $@
+	$(Q)test "$(words $(INITRD_VERSION))" = 1 || { echo "Invalid CZK_INITRD_VERSION" >&2; exit 1; }
+	$(call step,INITRD,$(@F)) rm -rf $(INITRD_ROOT)
+	$(Q)mkdir -p $(INITRD_ROOT)/bin
+	$(Q)cp $(USER_PROGRAMS) $(INITRD_ROOT)/bin/
+	$(Q)$(BUILD_DIR)/initrd-manifest > $(INITRD_ROOT)/initrd.manifest
+	$(Q)tar --format=ustar -C $(INITRD_ROOT) -cf $@.tmp initrd.manifest $(addprefix bin/,$(USER_PROGRAM_NAMES))
+	$(Q)mv $@.tmp $@
 
 -include $(DEPS)

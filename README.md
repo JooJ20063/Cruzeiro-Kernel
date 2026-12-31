@@ -53,6 +53,13 @@ Create a bootable ISO:
 make iso
 ```
 
+The root Makefile prints one line per build step, followed by artifact
+sizes and elapsed time. Use `make V=1 iso` to see the full commands and
+GRUB output, or `NO_COLOR=1 make iso` for plain text. Redirected output
+does not use color. Compiler and linker diagnostics are always visible.
+The compact ISO build keeps the GRUB transcript in `build/grub-mkrescue.log`
+and prints it on failure.
+
 The x86 boot requires a matching versioned initrd. `make iso` generates
 the manifest with the native C compiler (`HOSTCC`, default `cc`) and puts
 `build/initrd-<version>.tar` in the ISO under `/boot/`. The generated GRUB
