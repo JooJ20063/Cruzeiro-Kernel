@@ -15,8 +15,9 @@
 /**
  * Inicializa o RAMFS montando a imagem pré-carregada na memória RAM física/virtual
  * delimitada pelos endereços 'start' e 'end' (ex: módulo de boot do Multiboot2).
+ * Retorna NULL no sucesso ou um diagnóstico fatal. (0, 0) cria somente a raiz vazia.
  */
-void init_ramfs(uintptr_t start, uintptr_t end);
+const char *init_ramfs(uintptr_t start, uintptr_t end);
 
 /* Retorna o nó de arquivo (fs_node_t) correspondente ao diretório raiz ("/") do RAMFS */
 fs_node_t *ramfs_root(void);

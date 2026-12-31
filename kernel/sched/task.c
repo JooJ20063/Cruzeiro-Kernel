@@ -3,13 +3,14 @@
 #include <kernel/kmalloc.h>
 #include <kernel/vga.h>
 #include <kernel/vmm.h>
+#include <kernel/assert.h>
 #include <kernel/tty.h>
 #include <kernel/ring0_shell.h>
 #include <arch/x86/irq.h>
 #include <arch/x86/tss.h>
 
 /* Tamanho do stack de kernel para cada tarefa e seletores GDT para Ring 0 e Ring 3 */
-#define KERNEL_STACK_SIZE   4096
+#define KERNEL_STACK_SIZE   VMM_KERNEL_STACK_SIZE
 #define EFLAGS_IF           0x00000202U
 #define KERNEL_CS           0x08U
 #define KERNEL_DS           0x10U
@@ -21,6 +22,7 @@ extern uint8_t _user_text_start;
 extern uint8_t _user_text_end;
 extern uint8_t _user_data_start;
 extern uint8_t _user_data_end;
+extern uint8_t stack_top;
 
 /* Variáveis estáticas de controle do escalonador Round-Robin */
 static uint32_t quantum = 10; // Quantum padrão em ticks do timer (PIT)
@@ -136,27 +138,23 @@ static void wake_sleeping_tasks(void) {
  * Essencial para que transições de interrupção em Ring 3 restaurem a pilha do Kernel.
  */
 static void update_tss_for_task(task_t *task) {
-    if (task == 0 ||
-        task->kernel_stack == 0 ||
-        task->kernel_stack_size == 0) {
+    if (task == 0 || task == &idle_task) {
+        tss_set_kernel_stack((uint32_t)(uintptr_t)&stack_top);
         return;
     }
-
-    uint32_t stack_top =
-        (uint32_t)(uintptr_t)task->kernel_stack +
-        task->kernel_stack_size;
-
-    tss_set_kernel_stack(stack_top);
+    KASSERT(task->kernel_stack != 0 && task->kernel_stack_size == KERNEL_STACK_SIZE);
+    uint32_t top = (uint32_t)(uintptr_t)task->kernel_stack + task->kernel_stack_size;
+    tss_set_kernel_stack(top);
 }
 
-/* Ativa o espaço de memória virtual (CR3) pertencente ao processo da tarefa informada */
+/* Ativa o espaço de memória virtual pertencente ao processo da tarefa informada */
 static void activate_task_address_space(task_t *task) {
     if (task == 0 || task->process == 0) {
-        vmm_switch_address_space(vmm_kernel_cr3());
+        vmm_switch_address_space(vmm_kernel_space());
         return;
     }
 
-    vmm_switch_address_space(task->process->cr3);
+    vmm_switch_address_space(task->process->address_space);
 }
 
 /* Localiza a próxima tarefa no estado TASK_READY a partir da tarefa atual (Round-Robin) */
@@ -224,10 +222,10 @@ void sched_init(uint32_t quantum_ticks) {
     current = &idle_task;
 }
 
-/* Atribui o CR3 inicial do Kernel à tarefa Bootstrap/Idle */
-void sched_set_bootstrap_address_space(uint32_t cr3) {
-    idle_process.cr3 =
-        (cr3 != 0U) ? cr3 : vmm_kernel_cr3();
+/* Atribui o espaço de endereçamento inicial do Kernel à tarefa Bootstrap/Idle */
+void sched_set_bootstrap_address_space(vmm_space_t space) {
+    idle_process.address_space =
+        (space != VMM_SPACE_NONE) ? space : vmm_kernel_space();
 }
 
 /* Coloca a tarefa atual em suspensão por um número fixo de ticks do timer */
@@ -450,7 +448,9 @@ static task_t *find_task_by_pid(uint32_t pid) {
 
 /* Coleta e destrói o primeiro processo filho no estado ZOMBIE pertencente ao processo atual */
 int32_t task_wait_child(int32_t *status) {
+    const uint32_t irq = irq_save_disable();
     if (current == 0 || task_list == 0) {
+        irq_restore(irq);
         return -1;
     }
 
@@ -478,12 +478,11 @@ int32_t task_wait_child(int32_t *status) {
             last_exit_pid = pid;
             last_exit_code = code;
 
-            if (t->fpu_storage != 0) {
-                kfree(t->fpu_storage);
-            }
+            fpu_free_task(t);
 
             if (t->kernel_stack != 0) {
-                kfree(t->kernel_stack);
+                int released = vmm_free_kernel_stack(t->kernel_stack);
+                KASSERT(released == 0);
             }
 
             process_destroy(t->process);
@@ -493,6 +492,7 @@ int32_t task_wait_child(int32_t *status) {
                 task_count--;
             }
 
+            irq_restore(irq);
             return (int32_t)pid;
         }
 
@@ -501,6 +501,7 @@ int32_t task_wait_child(int32_t *status) {
 
     } while (t != task_list);
 
+    irq_restore(irq);
     return -1;
 }
 
@@ -534,12 +535,11 @@ static void reap_zombies(void) {
             last_exit_code =
                 (dead->process != 0) ? dead->process->exit_code : 0;
 
-            if (dead->fpu_storage != 0) {
-                kfree(dead->fpu_storage);
-            }
+            fpu_free_task(dead);
 
             if (dead->kernel_stack != 0) {
-                kfree(dead->kernel_stack);
+                int released = vmm_free_kernel_stack(dead->kernel_stack);
+                KASSERT(released == 0);
             }
 
             process_destroy(dead->process);
@@ -644,138 +644,73 @@ uint32_t sched_current_ppid(void){
     return current->process->parent_pid;
 }
 
-/* Cria uma nova tarefa executada exclusivamente em modo Kernel (Ring 0) */
-int sched_create_kernel_task(const char *name, void (*entry)(void)) {
-    task_t *task;
-    uint8_t *stack;
-    registers_t *frame;
-    process_t *process;
-    uint32_t parent_pid;
-    uintptr_t top;
-
-    if (entry == 0) {
-        return -1;
-    }
-
-    task = (task_t *)kmalloc(sizeof(task_t));
-    if (task == 0) {
-        return -2;
-    }
-
-    stack = (uint8_t *)kmalloc(KERNEL_STACK_SIZE);
-    if (stack == 0) {
-        kfree(task);
-        return -3;
-    }
-
-    parent_pid =
-        (current != 0 && current->process != 0)
-            ? current->process->pid
-            : 0U;
-
-    process = process_create(
-        name,
-        parent_pid,
-        vmm_kernel_cr3()
-    );
-    if (process == 0) {
-        kfree(stack);
-        kfree(task);
-        return -4;
-    }
-
-    mem_zero(task, sizeof(task_t));
-    mem_zero(stack, KERNEL_STACK_SIZE);
-
-    top = (uintptr_t)stack + KERNEL_STACK_SIZE;
-    top -= sizeof(registers_t);
-
-    frame = (registers_t *)top;
-    mem_zero(frame, sizeof(registers_t));
-
-    frame->gs = KERNEL_DS;
-    frame->fs = KERNEL_DS;
-    frame->es = KERNEL_DS;
-    frame->ds = KERNEL_DS;
-    frame->eip = (uint32_t)(uintptr_t)entry;
-    frame->cs = KERNEL_CS;
-    frame->eflags = EFLAGS_IF;
-
-    task->tid = next_tid++;
-    task->process = process;
-    task->state = TASK_READY;
-    task->context = frame;
-    task->kernel_stack = stack;
-    task->kernel_stack_size = KERNEL_STACK_SIZE;
-
-    add_task(task);
-    fpu_init_task(task);
-
-    return (int)process->pid;
+/* Each private space has exactly one owning process in the current model.
+ * Includes zombies until their resources have actually been collected.
+ * Caller holds the scheduler IRQ guard. */
+static uint8_t sched_space_attached(vmm_space_t space)
+{
+    if (task_list == 0) return 0U;
+    task_t *task = task_list;
+    do {
+        if (task->process != 0 && task->process->address_space == space) return 1U;
+        task = task->next;
+    } while (task != task_list);
+    return 0U;
 }
 
-/* Cria uma nova tarefa executada em modo Usuário (Ring 3) dentro de um espaço de endereçamento (CR3) específico */
-int sched_create_user_task_in_address_space(
-    const char *name,
-    uintptr_t entry,
-    uintptr_t user_stack_top,
-    uint32_t cr3
-) {
-    task_t *task;
-    uint8_t *stack;
-    registers_t *frame;
-    process_t *process;
-    uint32_t parent_pid;
-    uintptr_t top;
-
-    if (entry == 0U ||
-        user_stack_top == 0U ||
-        cr3 == 0U ||
-        cr3 == vmm_kernel_cr3()) {
+/*
+ * Construct a task privately. All fallible allocations (including the FPU
+ * context) precede process ownership transfer and scheduler publication.
+ * The supplied address space remains the caller's responsibility on every failure.
+ */
+static int sched_create_task(
+    const char *name, uintptr_t entry, uintptr_t user_stack_top,
+    vmm_space_t space, uint8_t user)
+{
+    const uint32_t irq = irq_save_disable();
+    if (user && (!vmm_space_is_private(space) || sched_space_attached(space))) {
+        irq_restore(irq);
         return -1;
     }
-
-    task = (task_t *)kmalloc(sizeof(task_t));
-    if (task == 0) {
-        return -2;
-    }
-
-    stack = (uint8_t *)kmalloc(KERNEL_STACK_SIZE);
-    if (stack == 0) {
-        kfree(task);
-        return -3;
-    }
-
-    parent_pid =
-        (current != 0 && current->process != 0)
-            ? current->process->pid
-            : 0U;
-
-    process = process_create(name, parent_pid, cr3);
-    if (process == 0) {
-        kfree(stack);
-        kfree(task);
-        return -4;
-    }
+    const uint32_t before = task_count;
+    const uint32_t heap_before = kmalloc_bytes_used();
+    int error = -2;
+    task_t *task = (task_t *)kmalloc(sizeof(task_t));
+    if (task == 0) goto failed;
 
     mem_zero(task, sizeof(task_t));
+    error = -3;
+    uint8_t *stack = (uint8_t *)vmm_alloc_kernel_stack();
+    if (stack == 0) goto free_task;
+
+    error = -5;
+    if (fpu_init_task(task) != 0) goto free_stack;
+
+    uint32_t parent_pid =
+        (current != 0 && current->process != 0)
+            ? current->process->pid : 0U;
+
+    /* Last fallible operation. process_create does not consume the address space on failure. */
+    error = -4;
+    process_t *process = process_create(name, parent_pid, space);
+    if (process == 0) goto free_fpu;
+
     mem_zero(stack, KERNEL_STACK_SIZE);
-
-    top = (uintptr_t)stack + KERNEL_STACK_SIZE;
-    top -= sizeof(registers_t);
-
-    frame = (registers_t *)top;
+    registers_t *frame =
+        (registers_t *)((uintptr_t)stack + KERNEL_STACK_SIZE - sizeof(registers_t));
     mem_zero(frame, sizeof(registers_t));
-
-    frame->gs = USER_DS;
-    frame->fs = USER_DS;
-    frame->es = USER_DS;
-    frame->ds = USER_DS;
+    const uint32_t ds = user ? USER_DS : KERNEL_DS;
+    frame->gs = ds;
+    frame->fs = ds;
+    frame->es = ds;
+    frame->ds = ds;
     frame->eip = (uint32_t)entry;
-    frame->cs = USER_CS;
+    frame->cs = user ? USER_CS : KERNEL_CS;
     frame->eflags = EFLAGS_IF;
-    frame->useresp = (uint32_t)user_stack_top;
-    frame->ss = USER_DS;
+    if (user) {
+        frame->useresp = (uint32_t)user_stack_top;
+        frame->ss = USER_DS;
+    }
 
     task->tid = next_tid++;
     task->process = process;
@@ -784,10 +719,41 @@ int sched_create_user_task_in_address_space(
     task->kernel_stack = stack;
     task->kernel_stack_size = KERNEL_STACK_SIZE;
 
+    KASSERT(task->fpu_storage != 0 && task->fpu_area != 0);
+    KASSERT(((uintptr_t)task->fpu_area & (FPU_SAVE_AREA_ALIGN - 1U)) == 0U);
+    KASSERT(task_count == before);
+    const int pid = (int)process->pid;
     add_task(task);
-    fpu_init_task(task);
+    KASSERT(task_count == before + 1U);
+    irq_restore(irq);
+    return pid;
 
-    return (int)process->pid;
+free_fpu:
+    fpu_free_task(task);
+free_stack:
+    KASSERT(vmm_free_kernel_stack(stack) == 0);
+free_task:
+    kfree(task);
+failed:
+    KASSERT(task_count == before);
+    KASSERT(kmalloc_bytes_used() == heap_before);
+    KASSERT(kheap_check());
+    irq_restore(irq);
+    return error;
+}
+
+int sched_create_kernel_task(const char *name, void (*entry)(void))
+{
+    if (entry == 0) return -1;
+    return sched_create_task(name, (uintptr_t)entry, 0U, vmm_kernel_space(), 0U);
+}
+
+int sched_create_user_task_in_address_space(
+    const char *name, uintptr_t entry, uintptr_t user_stack_top, vmm_space_t space)
+{
+    if (entry == 0U || user_stack_top == 0U ||
+        space == VMM_SPACE_NONE || space == vmm_kernel_space()) return -1;
+    return sched_create_task(name, entry, user_stack_top, space, 1U);
 }
 
 /* Executa um novo binário no processo atual (execve), substituindo a imagem de memória e os registradores */
@@ -795,11 +761,12 @@ int sched_exec_current_address_space(
     const char *name,
     uintptr_t entry,
     uintptr_t user_stack_top,
-    uint32_t cr3,
+    vmm_space_t space,
     registers_t *regs
 ) {
+    const uint32_t irq = irq_save_disable();
     process_t *process;
-    uint32_t old_cr3;
+    vmm_space_t old_space;
 
     if (current == 0 ||
         current == &idle_task ||
@@ -807,21 +774,23 @@ int sched_exec_current_address_space(
         regs == 0 ||
         entry == 0U ||
         user_stack_top == 0U ||
-        cr3 == 0U ||
-        cr3 == vmm_kernel_cr3()) {
+        !vmm_space_is_private(space)) {
+        irq_restore(irq);
         return -1;
     }
 
     process = current->process;
-    old_cr3 = process->cr3;
+    old_space = process->address_space;
 
-    if (old_cr3 == 0U ||
-        old_cr3 == vmm_kernel_cr3() ||
-        old_cr3 == cr3) {
+    if (!vmm_space_is_private(old_space) ||
+        old_space != vmm_current_space() ||
+        old_space == space ||
+        sched_space_attached(space)) {
+        irq_restore(irq);
         return -2;
     }
 
-    process->cr3 = cr3;
+    process->address_space = space;
     process->name = name;
     process->exit_code = 0;
     process->exited = 0U;
@@ -851,9 +820,10 @@ int sched_exec_current_address_space(
     current->context = regs;
 
     fpu_reset_task(current);
-    vmm_switch_address_space(cr3);
-    vmm_destroy_address_space(old_cr3);
-
+    vmm_switch_address_space(space);
+    vmm_destroy_address_space(old_space);
+    KASSERT(vmm_current_space() == space);
+    irq_restore(irq);
     return 0;
 }
 
@@ -863,29 +833,29 @@ int sched_create_user_task(
     void (*entry)(void),
     uintptr_t user_stack_top
 ) {
-    uint32_t cr3;
+    vmm_space_t space;
     int pid;
 
     if (entry == 0 || user_stack_top == 0U) {
         return -1;
     }
 
-    cr3 = vmm_create_address_space();
-    if (cr3 == 0U) {
+    space = vmm_create_address_space();
+    if (space == VMM_SPACE_NONE) {
         return -4;
     }
 
     if (vmm_clone_user_range(
-            cr3,
+            space,
             (uintptr_t)&_user_text_start,
             (uintptr_t)&_user_text_end,
             VMM_PAGE_USER) != 0 ||
         vmm_clone_user_range(
-            cr3,
+            space,
             (uintptr_t)&_user_data_start,
             (uintptr_t)&_user_data_end,
             VMM_PAGE_USER | VMM_PAGE_RW) != 0) {
-        vmm_destroy_address_space(cr3);
+        vmm_destroy_address_space(space);
         return -5;
     }
 
@@ -893,11 +863,11 @@ int sched_create_user_task(
         name,
         (uintptr_t)entry,
         user_stack_top,
-        cr3
+        space
     );
 
     if (pid < 0) {
-        vmm_destroy_address_space(cr3);
+        vmm_destroy_address_space(space);
         return -6;
     }
 

@@ -60,6 +60,14 @@ typedef struct tss_entry {
     uint16_t iomap_base;   // Offset do I/O Permission BitMap a partir do início da TSS
 } __attribute__((packed)) tss_entry_t;
 
+#define X86_TSS_SELECTOR 0x28U
+#define X86_DOUBLE_FAULT_TSS_SELECTOR 0x30U
+
+/* Set once, before enabling paging; the emergency task always uses kernel CR3. */
+void tss_set_double_fault_root(uint32_t root);
+int tss_double_fault_check(void);
+void x86_trigger_stack_overflow(uintptr_t bottom) __attribute__((noreturn));
+
 /* Inicializa a TSS, configura o descritor na GDT e carrega o registrador TR via 'ltr' */
 void tss_init(void);
 

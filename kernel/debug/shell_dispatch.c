@@ -47,8 +47,19 @@ static const shell_exact_command_t shell_exact_commands[] = {
     { "stdiotest", shell_cmd_stdiotest },
     { "kslots", shell_cmd_kslots },
 #ifndef __x86_64__
+    { "vmmtrans", shell_cmd_vmmtrans },
+    { "vmmlife", shell_cmd_vmmlife },
+    { "vmmown", shell_cmd_vmmown },
+    { "vmmclone", shell_cmd_vmmclone },
+    { "vmmtlb", shell_cmd_vmmtlb },
+    { "vmmprot", shell_cmd_vmmprot },
+    { "kstacktest", shell_cmd_kstacktest },
+    { "elfoom", shell_cmd_elfoom },
+    { "elfguard", shell_cmd_elfguard },
     { "ring3test", shell_cmd_ring3test },
+    { "ring3clean", shell_cmd_ring3clean },
     { "ring3fault", shell_cmd_ring3fault },
+    { "ring3prot", shell_cmd_ring3prot },
     { "ring3ud", shell_cmd_ring3ud },
     { "ring3gp", shell_cmd_ring3gp },
     { "ring3as", shell_cmd_ring3as },
@@ -76,7 +87,7 @@ void shell_run_command(const char *cmd) {
     }
 
     if (shell_str_eq(cmd, "help")) {
-        vga_puts("cmds: help clear ticks task ps pmm vmm tmptest mounttest devtest ttytest stdiotest ttyblocktest ttyfgtest ttycantest ttyfocus wp nullguard pfault kmalloc kfree krealloc kslots kheap kheapcheck ls mkdir cat touch echo elftest elfloadtest elfrun panic shutdown arch virt mapped unmap schedtest tss syscalltest ring3test ring3fault ring3ud ring3gp ring3as lastexit waittest\n");
+        vga_puts("cmds: help clear ticks task ps pmm vmm tmptest vmmtrans vmmlife vmmown vmmclone vmmtlb vmmprot kstacktest dftest mmaccount mounttest devtest ttytest stdiotest ttyblocktest ttyfgtest ttycantest ttyfocus wp nullguard pfault kmalloc kfree krealloc kslots kheap kheapcheck ls mkdir cat touch echo elftest elfloadtest elfoom elfguard elfrun panic shutdown arch virt mapped unmap schedtest tss syscalltest ring3test ring3clean ring3fault ring3prot ring3ud ring3gp ring3as lastexit waittest\n");
         vga_puts("write: echo <texto> > <arquivo> | cat > <arquivo> <texto>\n");
         vga_puts("panic modes: panic int3 | panic ud2 | panic div0(disabled) | panic null | panic int <n>\n");
         vga_puts("vmm dbg: virt <hex> | mapped <hex> | unmap <hex>\n");
@@ -109,10 +120,10 @@ void shell_run_command(const char *cmd) {
         vga_puts(vmm_is_enabled() ? "ON" : "OFF");
         vga_puts(" wp=");
         vga_puts(vmm_wp_is_enabled() ? "ON" : "OFF");
-        vga_puts(" cr3=");
-        vga_puthex(vmm_current_cr3());
+        vga_puts(" space=");
+        vga_puthex((uint32_t)vmm_space_debug_id(vmm_current_space()));
         vga_puts(" kernel=");
-        vga_puthex(vmm_kernel_cr3());
+        vga_puthex((uint32_t)vmm_space_debug_id(vmm_kernel_space()));
         vga_puts(" spaces=");
         vga_putdec(vmm_address_space_count());
         vga_puts(" temp=");
@@ -122,12 +133,19 @@ void shell_run_command(const char *cmd) {
         shell_cmd_ttyfocus(0);
     } else if (shell_str_starts(cmd, "ttyfocus ")) {
         shell_cmd_ttyfocus(shell_skip_spaces(cmd + 9));
+#ifndef __x86_64__
+    } else if (shell_str_eq(cmd, "dftest")) {
+        vga_puts(tss_double_fault_check() == 0
+            ? "dftest: GATE TSS ROOT STACK OK\n" : "dftest: FAIL\n");
+#endif
     } else if (shell_str_eq(cmd, "wp")) {
         vga_puts("CR0.WP=");
         vga_puts(vmm_wp_is_enabled() ? "ON" : "OFF");
         vga_puts("\n");
     } else if (shell_str_eq(cmd, "nullguard")) {
         vga_puts("null-page guard ativo (0x0 sem mapeamento). Teste com: panic null\n");
+    } else if (shell_str_eq(cmd, "mmaccount") || shell_str_starts(cmd, "mmaccount ")) {
+        shell_cmd_mmaccount(cmd[9] ? shell_skip_spaces(cmd + 10) : 0);
     } else if (shell_str_eq(cmd, "kheap")) {
         vga_puts("kheap used=");
         vga_putdec(kmalloc_bytes_used());

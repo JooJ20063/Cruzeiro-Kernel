@@ -35,6 +35,35 @@
 #   1=write, 2=exit, 3=getpid, 4=yield, 5=getppid, 6=sleep,
 #   7=wait, 8=open, 9=read, 10=close, 11=lseek, 12=fstat, 13=readdir.
 
+# EAX = unsigned ID, ECX = start of "pid=" or "ppid=".
+# Each process owns its copy of .userdata. Emit prefix, digits and
+# newline in one write, including after PID 9 in stress runs.
+print_task_id:
+    mov %esp, %esi
+    mov $task_id_digits, %edi
+    mov $10, %ebx
+1:
+    xor %edx, %edx
+    div %ebx
+    add $'0', %dl
+    push %edx
+    test %eax, %eax
+    jnz 1b
+2:
+    pop %edx
+    mov %dl, (%edi)
+    inc %edi
+    # The stack end for the digits is recorded before the division loop.
+    cmp %esi, %esp
+    jne 2b
+    movb $10, (%edi)
+    lea 1(%edi), %edx
+    sub %ecx, %edx
+    mov $1, %eax
+    mov $1, %ebx
+    int $0x80
+    ret
+
 .global user_test_entry
 user_test_entry:
     # Emite a mensagem inicial em stdout.
@@ -356,15 +385,8 @@ seek_stdio_test_done:
     mov $3, %eax
     int $0x80
 
-    # Conversão simplificada: representa corretamente apenas PIDs de 0 a 9.
-    add $'0', %al
-    mov %al, user_pid_digit
-
-    mov $1, %eax
-    mov $1, %ebx
     mov $pid_message, %ecx
-    mov $(pid_message_end-pid_message), %edx
-    int $0x80
+    call print_task_id
 
     # Informa que o teste solicitará suspensão.
     mov $1, %eax
@@ -405,15 +427,8 @@ seek_stdio_test_done:
     mov $5, %eax
     int $0x80
 
-    # Mesma limitação da conversão simplificada do PID.
-    add $'0', %al
-    mov %al, user_ppid_digit
-
-    mov $1, %eax
-    mov $1, %ebx
     mov $ppid_message, %ecx
-    mov $(ppid_message_end-ppid_message), %edx
-    int $0x80
+    call print_task_id
 
     # Encerra o teste principal com status 42.
     mov $2, %eax
@@ -686,6 +701,31 @@ user_fault_test_entry:
     jmp 1b
 
 
+# Direct CPU accesses: no uaccess software check involved.
+# Expected x86 #PF error codes: kernel read=0x5, kernel write=0x7,
+# user read-only text write=0x7. A returned access exits with sentinel 99.
+.global user_prot_kernel_read
+user_prot_kernel_read:
+    movl x86_protection_probe, %eax
+    jmp user_prot_unexpected
+
+.global user_prot_kernel_write
+user_prot_kernel_write:
+    movl $0xDEADBEEF, x86_protection_probe
+    jmp user_prot_unexpected
+
+.global user_prot_text_write
+user_prot_text_write:
+    movb user_prot_text_write, %al
+    movb %al, user_prot_text_write
+
+user_prot_unexpected:
+    mov $2, %eax
+    mov $99, %ebx
+    int $0x80
+1:
+    jmp 1b
+
 # Dados graváveis utilizados pelos testes vinculados ao kernel.
 .section .userdata, "aw", @progbits
 .align 16
@@ -866,20 +906,12 @@ fileio_stat:
 fileio_seek_buffer:
     .skip 16
 
-# As mensagens reservam somente um caractere para representar PID e PPID.
+ppid_message:
+    .ascii "p"
 pid_message:
     .ascii "pid="
-user_pid_digit:
-    .byte '0'
-    .ascii "\n"
-pid_message_end:
-
-ppid_message:
-    .ascii "ppid="
-user_ppid_digit:
-    .byte '0'
-    .ascii "\n"
-ppid_message_end:
+task_id_digits:
+    .skip 11     # uint32_t decimal + newline
 
 before_yield:
     .ascii "before yield\n"

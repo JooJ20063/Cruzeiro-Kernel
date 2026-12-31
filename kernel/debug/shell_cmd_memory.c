@@ -4,13 +4,22 @@
 #include <kernel/pmm.h>
 #include <kernel/vmm.h>
 #include <kernel/kmalloc.h>
+#include <kernel/mm_account.h>
+#include <kernel/irq_guard.h>
+#include <kernel/task.h>
+#ifndef __x86_64__
+#include <arch/x86/protection.h>
+#endif
 
 #define KHEAP_SLOTS 16
 
 static void *heap_slots[KHEAP_SLOTS];
 static uint32_t heap_slot_sizes[KHEAP_SLOTS];
+static mm_account_t account_before;
+static uint8_t account_valid;
 
 void shell_memory_init(void) {
+    account_valid = 0U;
     for (uint32_t i = 0; i < KHEAP_SLOTS; ++i) {
         heap_slots[i] = 0;
         heap_slot_sizes[i] = 0;
@@ -284,13 +293,13 @@ void shell_cmd_tmptest(void) {
         return;
     }
 
-    src_frame = pmm_alloc_frame_above(0x01000000U);
+    src_frame = pmm_alloc_frame_above(ARCH_MM_BOOTSTRAP_IDENTITY_END);
     if (src_frame == 0U) {
-        klog_warn("no free frame above 16 MiB");
+        klog_warn("no free frame above bootstrap identity window");
         return;
     }
 
-    dst_frame = pmm_alloc_frame_above(0x01000000U);
+    dst_frame = pmm_alloc_frame_above(ARCH_MM_BOOTSTRAP_IDENTITY_END);
     if (dst_frame == 0U) {
         pmm_free_frame(src_frame);
         klog_warn("second high frame unavailable");
@@ -341,4 +350,152 @@ void shell_cmd_tmptest(void) {
 
     pmm_free_frame(dst_frame);
     pmm_free_frame(src_frame);
+}
+
+void shell_cmd_vmmtrans(void)
+{
+    int result = vmm_test_transaction();
+    if (result == 0) {
+        vga_puts("vmmtrans: MAP REPLACE OOM PRESERVE OK\n");
+    } else {
+        vga_puts("vmmtrans: skipped (test state or insufficient resources)\n");
+    }
+}
+
+#ifndef __x86_64__
+void shell_cmd_vmmlife(void)
+{
+    int result = vmm_test_lifecycle();
+    if (result == 0) {
+        vga_puts("vmmlife: CREATE DESTROY INVALID OOM CAPACITY REUSE OK\n");
+    } else {
+        vga_puts("vmmlife: skipped (test state or insufficient resources)\n");
+    }
+}
+#endif
+
+#ifndef __x86_64__
+void shell_cmd_vmmown(void)
+{
+    int result = vmm_test_ownership();
+    if (result == 0) {
+        vga_puts("vmmown: CLAIM ALIAS GLOBAL OOM RELEASE OK\n");
+    } else {
+        vga_puts("vmmown: skipped (test state or insufficient resources)\n");
+    }
+}
+#endif
+
+#ifndef __x86_64__
+void shell_cmd_vmmclone(void)
+{
+    int result = vmm_test_clone();
+    if (result == 0) {
+        vga_puts("vmmclone: COPY OOM ROLLBACK RETRY RELEASE OK\n");
+    } else {
+        vga_puts("vmmclone: skipped (test state or insufficient resources)\n");
+    }
+}
+#endif
+
+#ifndef __x86_64__
+void shell_cmd_vmmtlb(void)
+{
+    int result = vmm_test_tlb();
+    if (result == 0) {
+        vga_puts("vmmtlb: BATCH REMAP UNMAP CR3 PRIVATE OK\n");
+    } else {
+        vga_puts("vmmtlb: skipped (test state or insufficient resources)\n");
+    }
+}
+#endif
+
+#ifndef __x86_64__
+void shell_cmd_vmmprot(void)
+{
+    if (x86_test_boot_protection() != 0) {
+        klog_warn("vmmprot: run with no user address spaces");
+        return;
+    }
+    vga_puts("vmmprot: WP NULL TEXT RODATA DATA BORROWED OK\n");
+}
+#endif
+
+#ifndef __x86_64__
+void shell_cmd_kstacktest(void)
+{
+    if (vmm_test_kernel_stacks() == 0) {
+        vga_puts("kstacktest: SHARED GUARD CAPACITY OOM REUSE RELEASE OK\n");
+    } else {
+        klog_warn("kstacktest: skipped (test state or insufficient resources)");
+    }
+}
+#endif
+
+
+/* The monitor runs in the idle task. Never compare a live/zombie workload
+ * with a quiescent baseline, or a heap with active debug allocations. */
+static int mm_account_snapshot(mm_account_t *out)
+{
+    uintptr_t irq = irq_guard_enter();
+    int ok = sched_current_pid() == 0U && sched_task_count() == 1U &&
+             vmm_current_space() == vmm_kernel_space() &&
+             vmm_address_space_count() == 0U && kheap_check();
+    for (uint32_t i = 0; i < KHEAP_SLOTS; ++i) {
+        if (heap_slots[i] != 0) ok = 0;
+    }
+    if (ok) {
+        out->free_frames = pmm_free_frame_count();
+        out->mapped_bytes = kmalloc_bytes_mapped();
+        out->used_bytes = kmalloc_bytes_used();
+    }
+    irq_guard_leave(irq);
+    return ok;
+}
+
+static void account_print(const char *name, mm_account_t s)
+{
+    vga_puts("mmaccount "); vga_puts(name);
+    vga_puts(": frames="); vga_putdec(s.free_frames);
+    vga_puts(" mapped="); vga_putdec(s.mapped_bytes);
+    vga_puts(" used="); vga_putdec(s.used_bytes);
+    vga_puts("\n");
+}
+
+void shell_cmd_mmaccount(const char *arg)
+{
+    if (!arg || (!shell_str_eq(arg, "begin") && !shell_str_eq(arg, "end"))) {
+        klog_warn("usage: mmaccount begin|end");
+        return;
+    }
+
+    mm_account_t snapshot;
+    if (!mm_account_snapshot(&snapshot)) {
+        klog_warn("mmaccount: idle only; collect tasks and free debug slots");
+        return;
+    }
+    if (shell_str_eq(arg, "begin")) {
+        account_before = snapshot;
+        account_valid = 1U;
+        account_print("begin", snapshot);
+        return;
+    }
+    if (!account_valid) {
+        klog_warn("mmaccount: capture begin first");
+        return;
+    }
+
+    account_print("before", account_before);
+    account_print("after", snapshot);
+    unsigned rc = mm_account_compare(account_before, snapshot, VMM_PAGE_SIZE);
+    if (rc == MM_ACCOUNT_OK) {
+        vga_puts("mmaccount: FRAMES HEAP USED OK\n");
+        /* Keep the original baseline; compare the next cycle to it again. */
+    } else {
+        vga_puts("mmaccount: FAIL");
+        if (rc & MM_ACCOUNT_BAD_GEOMETRY) vga_puts(" GEOMETRY");
+        if (rc & MM_ACCOUNT_FRAME_DELTA) vga_puts(" FRAME_DELTA");
+        if (rc & MM_ACCOUNT_HEAP_DELTA) vga_puts(" HEAP_USED_DELTA");
+        vga_puts("\n");
+    }
 }

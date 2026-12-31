@@ -5,50 +5,33 @@
 #include <arch/x86_64/regs.h>
 #else
 #include <arch/x86/regs.h>
+#include <arch/x86/tss.h>
 #endif
 #include <stdint.h>
 
-/* Força recursão infinita e estouro de pilha (Stack Overflow) para teste da Guard Page */
-#if defined(__clang__)
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Winfinite-recursion"
-__attribute__((noinline, noreturn, disable_tail_calls))
-#else
-__attribute__((noinline, noreturn))
-#endif
-static void force_stack_overflow(uint32_t depth) {
-    volatile uint8_t buffer[4096];
-
-    buffer[0] = (uint8_t)depth;
-    buffer[4095] = (uint8_t)(depth >> 8);
-
-    asm volatile ("" : : "g"(buffer) : "memory");
-
-    force_stack_overflow(depth + 1);
-}
-
-#if defined(__clang__)
-#pragma clang diagnostic pop
-#endif
+#include <kernel/vmm.h>
 
 /* Comando: pfault — Provoca falhas de página deliberadas para validação do handler #PF */
 void shell_cmd_pfault(const char *arg) {
     if (arg == 0 || *arg == 0){
-        klog_warn("usage: pfault [null|readonly|invalid|stack]");
+        klog_warn("usage: pfault [null|readonly|text|invalid|stack|bootstack|overflow|bootoverflow]");
         return;
     }
 
     if (shell_str_eq(arg, "null")) {
-        volatile uint32_t *p = (volatile uint32_t *)0x0;
-        *p = 0xDEADBEEFU;
-        return;
+        uintptr_t address = 0U;
+        asm volatile ("movl %1, (%0)" : : "r"(address), "r"(0xDEADBEEFU) : "memory");
+        kernel_panic("pfault: unexpected successful null write", 0);
     }
 
-    if (shell_str_eq(arg, "readonly")) {
-        extern uint8_t _rodata_start;
-        volatile uint32_t *p = (volatile uint32_t *)&_rodata_start;
-        *p = 0xCAFEBABEU;
-        return;
+    if (shell_str_eq(arg, "readonly") || shell_str_eq(arg, "text")) {
+        extern uint8_t _rodata_start, _text_start;
+        /* Write the same byte: still a real write, without corrupting code
+         * or constants if protection is broken. */
+        volatile uint8_t *p = shell_str_eq(arg, "text")
+            ? &_text_start : &_rodata_start;
+        *p = *p;
+        kernel_panic("pfault: unexpected successful write to read-only page", 0);
     }
 
     if (shell_str_eq(arg, "invalid")) {
@@ -57,12 +40,45 @@ void shell_cmd_pfault(const char *arg) {
         return;
     }
 
-    if (shell_str_eq(arg, "stack")) {
-        force_stack_overflow(0);
-        return;
+#ifndef __x86_64__
+    if (shell_str_eq(arg, "overflow") || shell_str_eq(arg, "bootoverflow")) {
+        extern uint8_t boot_stack_bottom;
+        uintptr_t bottom = (uintptr_t)&boot_stack_bottom;
+        if (tss_double_fault_check() != 0) {
+            kernel_panic("invalid double-fault setup", 0);
+        }
+        if (shell_str_eq(arg, "overflow")) {
+            void *stack = vmm_alloc_kernel_stack();
+            if (!stack) {
+                klog_warn("pfault: no stack available");
+                return;
+            }
+            bottom = (uintptr_t)stack;
+        }
+        if (vmm_is_mapped(bottom - VMM_PAGE_SIZE) || !vmm_is_mapped(bottom)) {
+            kernel_panic("invalid stack guard", 0);
+        }
+        x86_trigger_stack_overflow(bottom);
     }
+    if (shell_str_eq(arg, "stack") || shell_str_eq(arg, "bootstack")) {
+        extern uint8_t boot_stack_guard;
+        uintptr_t guard = (uintptr_t)&boot_stack_guard;
+        if (shell_str_eq(arg, "stack")) {
+            void *stack = vmm_alloc_kernel_stack();
+            if (stack == 0) {
+                klog_warn("pfault: no stack available");
+                return;
+            }
+            guard = (uintptr_t)stack - VMM_PAGE_SIZE;
+        }
+        /* Touch the guard from an intact stack so the CPU can push the
+         * exception frame; overflow modes exercise the double-fault task gate. */
+        asm volatile ("movl %1, (%0)" : : "r"(guard), "r"(0xDEADBEEFU) : "memory");
+        kernel_panic("pfault: unexpected successful guard write", 0);
+    }
+#endif
 
-    klog_warn("usage: pfault [null|readonly|invalid|stack]");
+    klog_warn("usage: pfault [null|readonly|text|invalid|stack|bootstack|overflow|bootoverflow]");
 }
 
 /* Comando: panic — Provoca parada de emergência do Kernel por diferentes causas */

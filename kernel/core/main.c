@@ -1,3 +1,4 @@
+#include <kernel/assert.h>
 #include <arch/x86/idt.h>
 #include <arch/x86/pic.h>
 #include <arch/x86/irq.h>
@@ -15,6 +16,7 @@
 #include <kernel/sched.h>
 #include <arch/x86/fpu.h>
 #include <arch/x86/tss.h>
+#include <arch/x86/protection.h>
 #include <kernel/version.h>
 #include <kernel/serial.h>
 #include <kernel/fd.h>
@@ -30,14 +32,6 @@ struct exception_info {
 /* Símbolos exportados pelo Linker Script para delimitação das seções da memória do Kernel */
 extern uint8_t _kernel_start;
 extern uint8_t _kernel_end;
-extern uint8_t _text_start;
-extern uint8_t _text_end;
-extern uint8_t _rodata_start;
-extern uint8_t _rodata_end;
-extern uint8_t _user_text_start;
-extern uint8_t _user_text_end;
-extern uint8_t _user_data_start;
-extern uint8_t _user_data_end;
 extern uint8_t stack_top;
 
 /* Tabela de nomes e siglas das exceções da CPU x86 */
@@ -62,9 +56,6 @@ static const struct exception_info exc[] = {
 #define PF_RESERVED    0x8U  // Bit reservado sobrescrito no Page Directory/Table
 #define PF_INSTR       0x10U // Falha durante busca de instrução (Instruction Fetch)
 
-#define KERNEL_STACK_LOW  0x00118000U
-#define KERNEL_STACK_HIGH 0x0011C000U
-
 /**
  * Varre a estrutura de tags do Multiboot2 enviada pelo bootloader para localizar
  * o primeiro módulo pré-carregado na memória física (utilizado para o initrd/ramfs).
@@ -83,92 +74,46 @@ static int multiboot2_first_module(
     }
 
     total_size = *(uint32_t *)(uintptr_t)mb_info_addr;
-    info_end = (uintptr_t)mb_info_addr + (uintptr_t)total_size;
+    if (total_size < 16U || (total_size & 7U) != 0U ||
+        total_size > UINT32_MAX - mb_info_addr) return -1;
+    info_end = (uintptr_t)mb_info_addr + total_size;
     tag = (struct multiboot2_tag *)((uintptr_t)mb_info_addr + 8U);
 
-    while ((uintptr_t)tag < info_end &&
-           tag->type != MULTIBOOT2_TAG_END) {
+    while (info_end - (uintptr_t)tag >= sizeof(*tag)) {
+        if (tag->type == MULTIBOOT2_TAG_END) break;
+        if (tag->size < sizeof(*tag) || tag->size > info_end - (uintptr_t)tag)
+            return -1;
         if (tag->type == MULTIBOOT2_TAG_MODULE) {
-            struct multiboot2_tag_module *module =
-                (struct multiboot2_tag_module *)tag;
-
-            if (module->mod_end > module->mod_start) {
-                *start_out = (uintptr_t)module->mod_start;
-                *end_out = (uintptr_t)module->mod_end;
-                return 0;
-            }
+            const struct multiboot2_tag_module *module =
+                (const struct multiboot2_tag_module *)tag;
+            if (tag->size < sizeof(*module) || module->mod_end <= module->mod_start)
+                return -1;
+            *start_out = module->mod_start;
+            *end_out = module->mod_end;
+            return 0;
         }
-
-        /* Avança para a próxima tag respeitando o alinhamento de 8 bytes */
-        tag = (struct multiboot2_tag *)(
-            ((uintptr_t)tag + tag->size + 7U) &
-            ~(uintptr_t)7U
-        );
+        tag = (struct multiboot2_tag *)((uintptr_t)tag + ((tag->size + 7U) & ~7U));
     }
 
     return -1;
 }
 
-/* Mapeia um intervalo de memória física de forma alinhada a páginas de 4KB no VMM */
-static int map_range_flags(uintptr_t start, uintptr_t end, uint32_t flags) {
-    uintptr_t page_start = start & ~(uintptr_t)0xFFFU;
-    uintptr_t page_end = (end + 0xFFFU) & ~(uintptr_t)0xFFFU;
-
-    for (uintptr_t addr = page_start; addr < page_end; addr += 0x1000U) {
-        if (vmm_map_page(addr, addr, flags) != 0) {
-            return -1;
-        }
-    }
-
-    return 0;
-}
-
-/* Aplica proteção de leitura/execução nas seções do Kernel (.text e .rodata) desativando o bit R/W */
-static void protect_kernel_ro_sections(void) {
-    if (map_range_flags((uintptr_t)&_text_start, (uintptr_t)&_text_end, 0) != 0) {
-        kernel_panic("failed to protect .text", 0);
-    }
-
-    if (map_range_flags((uintptr_t)&_rodata_start, (uintptr_t)&_rodata_end, 0) != 0) {
-        kernel_panic("failed to protect .rodata", 0);
-    }
-}
-
-/* Mapeia seções reservadas para executáveis de usuários com privilégios de Ring 3 (VMM_PAGE_USER) */
-static void map_user_sections(void) {
-    if (map_range_flags(
-        (uintptr_t)&_user_text_start,
-        (uintptr_t)&_user_text_end,
-        VMM_PAGE_USER) != 0) {
-            kernel_panic("failed to map .usertext", 0);
-        }
-    
-    if (map_range_flags(
-        (uintptr_t)&_user_data_start,
-        (uintptr_t)&_user_data_end,
-        VMM_PAGE_USER | VMM_PAGE_RW) != 0) {
-            kernel_panic("failed to map .userdata", 0);
-        }
-}
-
 /* Diagnostica a causa provável de um Page Fault com base no endereço e no código de erro */
-static void page_fault_classify(registers_t *r, uint32_t addr, uint32_t err) {
+static void page_fault_classify(uint32_t addr, uint32_t err) {
     vga_puts("Type: ");
 
-    if ((err & PF_PRESENT) && (err & PF_WRITE)) {
+    if (err & PF_RESERVED) {
+        vga_puts("RESERVED PAGE-TABLE BIT VIOLATION");
+    } else if ((err & PF_PRESENT) && (err & PF_WRITE)) {
         vga_puts("WRITE TO READ-ONLY PAGE");
     } else if (!(err & PF_PRESENT)) {
-        uint32_t stack_guard = (r->esp & 0xFFFFF000U) - 0x1000U;
-
-        if (addr == 0 || addr < 0x1000U) {
+        if (addr == 0 || addr < VMM_PAGE_SIZE) {
             vga_puts("NULL POINTER / INVALID ACCESS");
-        } else if ((addr & 0xFFFFF000U) == stack_guard) {
-            vga_puts("STACK OVERFLOW / GUARD PAGE");
+        } else if (x86_is_boot_stack_guard(addr) || vmm_is_kernel_stack_guard(addr)) {
+            vga_puts("KERNEL STACK GUARD PAGE");
         } else {
             vga_puts("NON-PRESENT PAGE / INVALID ACCESS");
         }
-    } else if (err & PF_RESERVED) {
-        vga_puts("RESERVED PAGE-TABLE BIT VIOLATION");
     } else if (err & PF_INSTR) {
         vga_puts("INSTRUCTION FETCH FAULT");
     } else {
@@ -191,16 +136,9 @@ static void print_pf_error(uint32_t err) {
     vga_puts("\n");
 }
 
-/* Lê o registrador de controle CR2 (contém o endereço virtual que causou o Page Fault) */
-static uint32_t read_cr2(void) {
-    uint32_t value;
-    asm volatile ("mov %%cr2, %0" : "=r"(value));
-    return value;
-}
-
 /* Handler específico da exceção #PF (Page Fault - Vetor 14) */
 static registers_t *page_fault_handler(registers_t *r) {
-    uint32_t fault_addr = read_cr2();
+    uint32_t fault_addr = (uint32_t)vmm_fault_address();
 
     /* Se a falha ocorreu em Ring 3, encerra apenas a tarefa ofensora e evita o Kernel Panic */
     if ((r->cs & 0x3U) == 0x3U) {
@@ -229,7 +167,7 @@ static registers_t *page_fault_handler(registers_t *r) {
     vga_puthex(r->err);
     vga_puts("\n");
 
-    page_fault_classify(r, fault_addr, r->err);
+    page_fault_classify(fault_addr, r->err);
     print_pf_error(r->err);
 
     vga_puts("\nCPU state:\n");
@@ -385,22 +323,20 @@ void kernel_main(uint32_t mb_info_addr) {
    fpu_init();
 
    /* Localiza módulo initrd nos dados repassados pelo bootloader */
-   (void)multiboot2_first_module(
-       mb_info_addr,
-       &initrd_phys_start,
-       &initrd_phys_end
-   );
+   if (multiboot2_first_module(mb_info_addr, &initrd_phys_start, &initrd_phys_end) != 0) {
+       kernel_panic("initrd: missing or invalid module", 0);
+   }
 
    /* Inicialização dos gerenciadores de memória física (PMM), virtual (VMM) e Heap (kmalloc) */
    pmm_init_from_multiboot(mb_info_addr, (uintptr_t)&_kernel_start, (uintptr_t)&_kernel_end);
    vmm_init();
-   sched_set_bootstrap_address_space(vmm_kernel_cr3());
-   protect_kernel_ro_sections();
-   map_user_sections();
+   sched_set_bootstrap_address_space(vmm_kernel_space());
+   x86_protect_boot_sections();
+   KASSERT(tss_double_fault_check() == 0);
    kmalloc_init();
 
    /* Carregamento do RAMFS a partir do módulo da initrd na memória física */
-   if (initrd_phys_end > initrd_phys_start) {
+   {
        uint32_t initrd_size =
            (uint32_t)(initrd_phys_end - initrd_phys_start);
        uint8_t *initrd_copy =
@@ -417,12 +353,12 @@ void kernel_main(uint32_t mb_info_addr) {
            kernel_panic("failed to copy initrd module", 0);
        }
 
-       init_ramfs(
+       const char *error = init_ramfs(
            (uintptr_t)initrd_copy,
            (uintptr_t)initrd_copy + initrd_size
        );
-   } else {
-       init_ramfs(0, 0);
+       if (error) kernel_panic(error, 0);
+       klog_info("initrd: compatible version=" CZK_INITRD_VERSION " arch=" CZK_ARCH);
    }
 
    /* Montagem do sistema de arquivos de dispositivos virtuais (/dev) */
@@ -451,14 +387,14 @@ void kernel_main(uint32_t mb_info_addr) {
    vga_puts(vmm_wp_is_enabled() ? "ON" : "OFF");
    vga_puts(" null-guard=ON ramfs=ON devfs=ON\n");
 
-   /* Habilita interrupções de hardware na CPU x86 (Assembly 'sti') */
-   asm volatile ("sti");
-
-   /* Inicializa o Shell interativo em Ring 0 */
+   /* Initialize before accepting input. The shell must run as PID 0, not
+    * as the task whose kernel stack happened to take a keyboard/COM1 IRQ.
+    * Keep the existing non-preemptible monitor semantics. STI's interrupt
+    * shadow covers HLT so input cannot be lost between drain and sleep. */
    ring0_shell_init();
-
-   /* Loop ocioso do Kernel (Kernel Idle Loop) em instrução HLT */
-   for(;;) {
-       asm volatile ("hlt");
+   for (;;) {
+       asm volatile ("cli" : : : "memory");
+       ring0_shell_drain();
+       asm volatile ("sti; hlt" : : : "memory");
    }
 }

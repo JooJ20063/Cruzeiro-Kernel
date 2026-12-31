@@ -75,22 +75,24 @@ void fpu_init(void) {
 }
 
 /* Alocação de Context_Buffer da FPU com margem de alinhamento definido*/
-void fpu_init_task(task_t *task) {
+int fpu_init_task(task_t *task) {
     if (task == 0) {
-        return;
+        return -1;
+    }
+    if (task->fpu_storage != 0) {
+        return 0;
     }
 
     task->fpu_storage = kmalloc(FPU_SAVE_AREA_SIZE + FPU_SAVE_AREA_ALIGN);
-
     if (task->fpu_storage == 0) {
         task->fpu_area = 0;
         task->fpu_initialized = 0;
-        return;
+        return -1;
     }
 
     task->fpu_area = (uint8_t *)align16((uintptr_t)task->fpu_storage);
     task->fpu_initialized = 0;
-
+    return 0;
 }
 
 void fpu_reset_task(task_t *task) {
@@ -111,6 +113,11 @@ void fpu_free_task(task_t *task) {
         return;
     }
 
+    /* The hardware owner must not outlive the TCB or its context. */
+    if (fpu_owner == task) {
+        fpu_owner = 0;
+        fpu_set_ts();
+    }
     if (task->fpu_storage != 0) {
         kfree(task->fpu_storage);
     }
@@ -147,7 +154,7 @@ void fpu_handle_nm(void) {
     
     // Alocação sob demanda (Lazy) se a tarefa nunca usou 
     if (current->fpu_area == 0) {
-        fpu_init_task(current);
+        (void)fpu_init_task(current);
     } 
     
     // Fallback caso ocorra falha de alocação

@@ -85,7 +85,7 @@ static int shell_verify_loaded_elf(fs_node_t *node, const elf32_loaded_image_t *
     uint8_t actual[64];
     int status;
 
-    if (node == 0 || loaded == 0 || loaded->cr3 == 0U) {
+    if (node == 0 || loaded == 0 || loaded->address_space == VMM_SPACE_NONE) {
         return 0;
     }
 
@@ -116,7 +116,7 @@ static int shell_verify_loaded_elf(fs_node_t *node, const elf32_loaded_image_t *
         while (remaining != 0U) {
             uint32_t page_remaining = VMM_PAGE_SIZE - (virt & (VMM_PAGE_SIZE - 1U));
             uint32_t chunk = shell_min_u32(remaining, shell_min_u32(page_remaining, (uint32_t)sizeof(expected)));
-            uintptr_t phys = vmm_translate_address_space(loaded->cr3, virt);
+            uintptr_t phys = vmm_translate_address_space(loaded->address_space, virt);
 
             if (phys == 0U ||
                 read_fs(node, file_offset, chunk, expected) != chunk ||
@@ -141,7 +141,7 @@ static int shell_verify_loaded_elf(fs_node_t *node, const elf32_loaded_image_t *
         while (remaining != 0U) {
             uint32_t page_remaining = VMM_PAGE_SIZE - (virt & (VMM_PAGE_SIZE - 1U));
             uint32_t chunk = shell_min_u32(remaining, shell_min_u32(page_remaining, (uint32_t)sizeof(actual)));
-            uintptr_t phys = vmm_translate_address_space(loaded->cr3, virt);
+            uintptr_t phys = vmm_translate_address_space(loaded->address_space, virt);
 
             if (phys == 0U || vmm_copy_from_phys(actual, phys, chunk) != 0) {
                 return 0;
@@ -191,11 +191,11 @@ void shell_cmd_elfloadtest(const char *path) {
         return;
     }
 
-    entry_phys = vmm_translate_address_space(loaded.cr3, loaded.entry);
+    entry_phys = vmm_translate_address_space(loaded.address_space, loaded.entry);
 
     content_ok = (uint8_t)(
         entry_phys != 0U &&
-        vmm_get_page_flags_address_space(loaded.cr3, loaded.entry, &entry_flags) == 0 &&
+        vmm_get_page_flags_address_space(loaded.address_space, loaded.entry, &entry_flags) == 0 &&
         (entry_flags & VMM_PAGE_USER) != 0U &&
         shell_verify_loaded_elf(node, &loaded)
     );
@@ -203,8 +203,8 @@ void shell_cmd_elfloadtest(const char *path) {
     vga_puts("elfloadtest: ");
     vga_puts(target);
     vga_puts(content_ok ? " LOAD OK\n" : " VERIFY FAILED\n");
-    vga_puts(" cr3=");
-    vga_puthex(loaded.cr3);
+    vga_puts(" space=");
+    vga_puthex((uint32_t)vmm_space_debug_id(loaded.address_space));
     vga_puts(" entry=");
     vga_puthex(loaded.entry);
     vga_puts(" entry_phys=");
@@ -259,4 +259,25 @@ void shell_cmd_elfrun(const char *path) {
     /* Transfere o foco de entrada de teclado para o processo recém-criado */
     tty1_flush_input();
     tty1_set_foreground_pid(pid);
+}
+
+void shell_cmd_elfoom(void)
+{
+    fs_node_t *node = vfs_resolve("/bin/hello");
+    int result = elf32_test_oom(node);
+    if (result == 0) {
+        vga_puts("elfoom: IMAGE STACK TASK OOM ROLLBACK OK\n");
+    } else {
+        vga_puts("elfoom: skipped (test state or insufficient resources)\n");
+    }
+}
+
+void shell_cmd_elfguard(void)
+{
+    fs_node_t *node = vfs_resolve("/bin/hello");
+    if (elf32_test_stack_guard(node) == 0) {
+        vga_puts("elfguard: BOUNDARY COLLISION STACK GUARD RELEASE OK\n");
+    } else {
+        klog_warn("elfguard: skipped (test state or insufficient resources)");
+    }
 }

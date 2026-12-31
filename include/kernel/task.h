@@ -37,7 +37,7 @@ typedef enum task_block_reason {
  */
 typedef struct task_struct {
     uint32_t tid;            // Identificador único da tarefa (Thread ID)
-    process_t *process;      // Ponteiro para o processo proprietário (PCB com espaço virtual/CR3)
+    process_t *process;      // Ponteiro para o processo proprietário (PCB com espaço virtual)
 
     task_state_t state;              // Estado atual de execução
     task_block_reason_t block_reason; // Causa do bloqueio (se state == TASK_BLOCKED)
@@ -66,7 +66,7 @@ typedef int (*wait_condition_t)(void *ctx);
 
 /* Inicialização e controle do Escalonador */
 void sched_init(uint32_t quantum_ticks);
-void sched_set_bootstrap_address_space(uint32_t cr3);
+void sched_set_bootstrap_address_space(vmm_space_t space);
 registers_t *sched_tick_irq(registers_t *regs);  // Handler de IRQ0 (Timer): realiza o context switch
 registers_t *sched_yield_irq(registers_t *regs); // Handler de interrupção de cesso voluntário de CPU
 
@@ -85,14 +85,14 @@ int sched_create_kernel_task(const char *name, void (*entry)(void));
 int sched_create_user_task(const char *name, void (*entry)(void), uintptr_t user_stack_top);
 
 /**
- * Cria uma tarefa em Ring 3 em um espaço de endereçamento (CR3) pré-configurado.
- * A posse do CR3 é transferida para o novo processo apenas em caso de sucesso.
+ * Cria uma tarefa em Ring 3 em um espaço de endereçamento pré-configurado.
+ * A posse do espaço de endereçamento é transferida para o novo processo apenas em caso de sucesso.
  */
 int sched_create_user_task_in_address_space(
     const char *name,
     uintptr_t entry,
     uintptr_t user_stack_top,
-    uint32_t cr3
+    vmm_space_t space
 );
 
 /* Reemplaza a imagem e o espaço de endereçamento do processo atual (mecanismo execve) */
@@ -100,7 +100,7 @@ int sched_exec_current_address_space(
     const char *name,
     uintptr_t entry,
     uintptr_t user_stack_top,
-    uint32_t cr3,
+    vmm_space_t space,
     registers_t *regs
 );
 

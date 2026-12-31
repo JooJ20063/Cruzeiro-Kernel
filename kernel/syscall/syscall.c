@@ -592,7 +592,7 @@ registers_t *syscall_handler(registers_t *regs) {
                 break;
             }
 
-            /* Em caso de sucesso, o contexto e o CR3 do processo são substituídos e a execução salta para o novo ELF */
+            /* Em caso de sucesso, o contexto e o espaço de endereçamento do processo são substituídos e a execução salta para o novo ELF */
             return regs;
         }
 

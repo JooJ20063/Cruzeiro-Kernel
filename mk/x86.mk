@@ -1,4 +1,5 @@
 CC ?= gcc
+HOSTCC ?= cc
 AS ?= as
 LD ?= ld
 
@@ -10,12 +11,18 @@ LDFLAGS ?= -m elf_i386 -T arch/x86/linker.ld
 DEPFLAGS := -MMD -MP
 
 USER_ELF_DIR := $(BUILD_DIR)/userspace
-USER_PROGRAM_NAMES := hello execprobe
+USER_PROGRAM_NAMES := hello execprobe stackprobe
 USER_PROGRAM_OBJS := $(addprefix $(USER_ELF_DIR)/,$(addsuffix .o,$(USER_PROGRAM_NAMES)))
 USER_PROGRAMS := $(addprefix $(USER_ELF_DIR)/,$(USER_PROGRAM_NAMES))
 USER_CRT0_OBJ := $(USER_ELF_DIR)/crt0.o
 INITRD_ROOT := $(BUILD_DIR)/initrd-root
-INITRD_IMAGE := $(BUILD_DIR)/initrd.tar
+# Expand the C macro (including aliases) without duplicating the version.
+# Accept only a single filename-safe token before using it in Make or GRUB.
+INITRD_VERSION := $(shell echo CZK_INITRD_VERSION | \
+	$(HOSTCC) -E -P -x c -include include/kernel/version.h - | \
+	LC_ALL=C sed -n 's/^"\([A-Za-z0-9][A-Za-z0-9._+-]*\)"$$/\1/p')
+INITRD_NAME := initrd-$(INITRD_VERSION).tar
+INITRD_IMAGE := $(BUILD_DIR)/$(INITRD_NAME)
 USER_CPPFLAGS := -Iuapi/include
 USER_CFLAGS := -m32 -ffreestanding -Wall -Wextra -Werror -fno-pic -fno-pie -fno-stack-protector -fno-asynchronous-unwind-tables -fno-unwind-tables
 
@@ -26,11 +33,11 @@ C_SRCS := \
 	kernel/core/main.c \
 	kernel/core/klog.c \
 	kernel/core/panic.c \
-	kernel/mm/vmm.c \
 	kernel/mm/pmm.c \
 	kernel/mm/kmalloc.c \
 	kernel/fs/vfs.c \
 	kernel/fs/fd.c \
+	kernel/fs/initrd.c \
 	kernel/fs/ramfs.c \
 	kernel/fs/devfs.c \
 	kernel/fs/tty.c \
@@ -44,12 +51,17 @@ C_SRCS := \
 	kernel/debug/shell_cmd_tty.c \
 	kernel/debug/shell_cmd_ring3.c \
 	kernel/debug/shell_cmd_tasks.c \
+	kernel/debug/mm_pressure.c \
 	kernel/debug/shell_cmd_memory.c \
 	kernel/debug/shell_cmd_elf.c \
 	kernel/debug/shell_cmd_fs.c \
 	kernel/debug/shell_parse.c \
 	kernel/syscall/syscall.c \
 	kernel/uaccess/uaccess.c \
+	arch/x86/mm/vmm.c \
+	arch/x86/mm/paging.c \
+	arch/x86/mm/protection.c \
+	arch/x86/mm/tlb.c \
 	arch/x86/cpu/idt.c \
 	arch/x86/cpu/irq.c \
 	arch/x86/cpu/pic.c \
@@ -70,7 +82,7 @@ ASM_OBJS := $(addprefix $(BUILD_DIR)/,$(ASM_SRCS:.s=.o))
 OBJS := $(C_OBJS) $(ASM_OBJS)
 DEPS := $(C_OBJS:.o=.d)
 
-$(KERNEL_X86): $(OBJS)
+$(KERNEL_X86): $(OBJS) arch/x86/linker.ld
 	$(LD) $(LDFLAGS) -o $@ $(OBJS)
 
 $(BUILD_DIR)/%.o: %.c
@@ -92,10 +104,17 @@ $(USER_ELF_DIR)/%.o: tests/elf/%.c
 $(USER_ELF_DIR)/%: $(USER_ELF_DIR)/%.o $(USER_CRT0_OBJ) tests/elf/user.ld
 	$(LD) -m elf_i386 -T tests/elf/user.ld -o $@ $(USER_CRT0_OBJ) $<
 
-$(INITRD_IMAGE): $(USER_PROGRAMS)
+$(BUILD_DIR)/initrd-manifest: tools/initrd_manifest.c include/kernel/initrd.h include/kernel/version.h
+	@mkdir -p $(dir $@)
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -idirafter include $< -o $@
+
+$(INITRD_IMAGE): $(USER_PROGRAMS) $(BUILD_DIR)/initrd-manifest mk/x86.mk
+	@test "$(words $(INITRD_VERSION))" = 1 || { echo "Invalid CZK_INITRD_VERSION" >&2; exit 1; }
 	rm -rf $(INITRD_ROOT)
 	mkdir -p $(INITRD_ROOT)/bin
 	cp $(USER_PROGRAMS) $(INITRD_ROOT)/bin/
-	tar --format=ustar -C $(INITRD_ROOT) -cf $@ $(addprefix bin/,$(USER_PROGRAM_NAMES))
+	$(BUILD_DIR)/initrd-manifest > $(INITRD_ROOT)/initrd.manifest
+	tar --format=ustar -C $(INITRD_ROOT) -cf $@.tmp initrd.manifest $(addprefix bin/,$(USER_PROGRAM_NAMES))
+	mv $@.tmp $@
 
 -include $(DEPS)

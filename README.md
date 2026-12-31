@@ -53,6 +53,13 @@ Create a bootable ISO:
 make iso
 ```
 
+The x86 boot requires a matching versioned initrd. `make iso` generates
+the manifest with the native C compiler (`HOSTCC`, default `cc`) and puts
+`build/initrd-<version>.tar` in the ISO under `/boot/`. The generated GRUB
+configuration uses that same filename.
+Run `make test-initrd-qemu` to check successful and rejected boots.
+See [D09 in the runtime guide](docs/RUNTIME.md#d09-versão-do-initrd).
+
 Run with VGA:
 
 ```bash

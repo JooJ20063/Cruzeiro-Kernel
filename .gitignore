@@ -17,3 +17,5 @@ iso/
 *.swp
 
 *.py
+!tests/mm/qemu_serial.py
+!tests/boot/initrd_qemu.py

@@ -10,6 +10,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <kernel/vmm.h>
 #include <kernel/vfs.h>
 #include <arch/x86/regs.h>
 
@@ -108,9 +109,9 @@ typedef struct {
     uint32_t load_segment_count;   // Quantidade de segmentos PT_LOAD encontrados
 } elf32_image_info_t;
 
-/* Estrutura que representa um executável ELF carregado e mapeado num espaço de endereçamento (CR3) */
+/* Estrutura que representa um executável ELF carregado e mapeado num espaço de endereçamento */
 typedef struct {
-    uint32_t cr3;                  // Endereço do Page Directory onde a imagem foi mapeada
+    vmm_space_t address_space;                  // Espaço de endereçamento em que a imagem foi mapeada
     elf32_addr_t entry;            // Ponto de entrada
     elf32_addr_t lowest_vaddr;     // Limite inferior do espaço virtual ocupado
     elf32_addr_t highest_vaddr;    // Limite superior do espaço virtual ocupado
@@ -222,3 +223,9 @@ int elf32_exec_current(
 
 /* Converte um código de status de erro elf32_status_t para uma string legível */
 const char *elf32_status_string(int status);
+
+/* Idle-only PMM/heap exhaustion diagnostic for the RAMFS hello fixture. */
+int elf32_test_oom(fs_node_t *node);
+
+/* Idle-only ELF stack/guard collision and cleanup diagnostic. */
+int elf32_test_stack_guard(fs_node_t *node);

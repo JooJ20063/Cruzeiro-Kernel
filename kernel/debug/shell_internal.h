@@ -27,6 +27,8 @@ void shell_write_text_file(const char *name, const char *text);
 /* Comandos de diagnostico ELF (privados ao monitor Ring 0). */
 void shell_cmd_elftest(const char *path);
 void shell_cmd_elfloadtest(const char *path);
+void shell_cmd_elfoom(void);
+void shell_cmd_elfguard(void);
 void shell_cmd_elfrun(const char *path);
 
 
@@ -39,6 +41,14 @@ void shell_cmd_kmalloc_slot(const char *arg);
 void shell_cmd_kfree_slot(const char *arg);
 void shell_cmd_krealloc_slot(const char *arg);
 void shell_cmd_tmptest(void);
+void shell_cmd_vmmtrans(void);
+void shell_cmd_vmmlife(void);
+void shell_cmd_vmmown(void);
+void shell_cmd_vmmclone(void);
+void shell_cmd_vmmtlb(void);
+void shell_cmd_vmmprot(void);
+void shell_cmd_kstacktest(void);
+void shell_cmd_mmaccount(const char *arg);
 void shell_memory_init(void);
 
 
@@ -53,7 +63,9 @@ void shell_cmd_waittest(void);
 /* Testes especificos da arquitetura x86 (Ring 3). */
 #ifndef __x86_64__
 void shell_cmd_ring3test(void);
+void shell_cmd_ring3clean(void);
 void shell_cmd_ring3fault(void);
+void shell_cmd_ring3prot(void);
 void shell_cmd_ring3ud(void);
 void shell_cmd_ring3gp(void);
 void shell_cmd_ring3as(void);

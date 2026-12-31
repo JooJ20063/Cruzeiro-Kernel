@@ -28,20 +28,26 @@ The CZK diagnostic shell provides direct access to several kernel subsystems, in
 The current input path is:
 
 ```text
-PS/2 Keyboard
+PS/2 (IRQ1) or serial (IRQ4)
    ↓
-IRQ1
+input routing → foreground TTY, if active
    ↓
-keyboard handler
+bounded shell queue
    ↓
-scancode translation
-   ↓
-shell input buffer
+idle task (PID 0, kernel address space, bootstrap stack)
    ↓
 command parser
 ```
 
-Commands are executed directly inside the kernel.
+On x86, interrupts enqueue shell input; they never dispatch commands on
+an interrupted task's stack. The single-CPU idle loop drains the queue
+under the existing IRQ mask, then executes STI; HLT. This keeps commands
+non-preemptible without attributing shell-created tasks to arbitrary
+processes. A foreground TTY still receives input directly. A change of
+focus during a batch redirects subsequent bytes. Overlong commands or
+queue overflow discard input through the next newline, never execute
+a truncated command. Type commands after the prompt; long diagnostics
+can still prevent the UART from being serviced.
 
 ---
 
@@ -780,3 +786,4 @@ drivers
 ```
 
 User-facing commands will eventually move into the Cruzeiro OS userspace instead of being implemented inside the kernel.
+- `ring3clean`: after collecting all child tasks, remove only the verified file I/O fixture created by `ring3test`. Does not remove preexisting or changed files. Run before the final `mmaccount end` comparison.

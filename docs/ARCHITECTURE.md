@@ -428,6 +428,18 @@ Page-directory and page-table frames are still allocated below 12 MiB so the cur
 
 Virtual page zero remains unmapped as protection against null pointer dereferences.
 
+### x86 paging, TLB and VMM boundary (M3.1–M3.3)
+
+- `arch/x86/mm/paging.c` and `arch/x86/include/arch/x86/paging.h`: non-PAE page-table geometry, CR3 load/read, paging and write-protect enablement, CR2 fault address.
+- `arch/x86/mm/tlb.c` and `arch/x86/include/arch/x86/tlb.h`: local CPU page/range invalidation after final PDE/PTE publication. Loading a different CR3 discards the previous non-global translations.
+- `arch/x86/mm/vmm.c`: address-space lifecycle, mapping transactions, permission policy and frame ownership. The public API in `include/kernel/vmm.h` exposes an opaque `vmm_space_t` handle. Only the backend encodes or decodes hardware roots (CR3 on x86). Consumers never cast a handle to a physical address.
+
+- `arch/x86/include/arch/mm_layout.h`: build-selected layout for PMM, VMM, heap and uaccess (4 KiB pages, 512 MiB physical address ceiling, low-memory reservation, direct-access table pool, bootstrap window, heap and user VA bounds). The x86 addresses are unchanged. The generic PMM still indexes absolute physical frame numbers and parses Multiboot2; nonzero-base DRAM and other boot protocols remain separate porting work.
+
+The generic handle supports absence (`VMM_SPACE_NONE`), equality, and backend operations. It is not a numeric root or a pointer to memory consumers may dereference. Current backend handles are not generation-tagged, so retired handles must not be retained or used after destruction. The VMM address-space interface is now separated from x86 root semantics; physical addresses, bootstrap parsing, scheduler register frames and ELF/uapi details still require explicit work for RISC-V.
+
+The current x86 VMM is serialized with nested local IRQ guards. No SMP shootdown, PCID, PAE, or x86-64 implementation is implied. `vmmtlb` exercises actual volatile accesses after batch replacement, last-PTE removal/recreation and switches between private address spaces; it also checks frame recovery.
+
 ---
 
 ## 14. Memory Protection
@@ -518,7 +530,7 @@ A `process_t` owns process-wide resources:
 - PID and parent PID;
 - process name;
 - exit status;
-- address-space handle (`cr3`);
+- opaque address-space handle (`address_space`, type `vmm_space_t`);
 - file descriptor table.
 
 A `task_t` owns execution and scheduler state:
@@ -885,7 +897,7 @@ Current ownership is:
 process_t
 ├── PID / PPID
 ├── name and exit status
-├── CR3 / address-space handle
+├── opaque address-space handle (`vmm_space_t`)
 └── FD table
 
 task_t
@@ -901,7 +913,7 @@ Every process still has exactly one task, but user processes now receive a priva
 
 Kernel mappings remain supervisor-only and reference the same physical kernel frames in every address space. The linked Ring 3 `.usertext` and `.userdata` sections are copied into private physical frames for each user process, so two processes may use the same virtual addresses without sharing writable userspace state.
 
-The scheduler switches `CR3` together with the task context. Kernel heap mappings are synchronized into all live address spaces so privilege transitions and kernel stacks remain valid across a context switch.
+The scheduler switches the opaque address-space handle together with the task context; the x86 backend loads CR3. A private address space may have only one owning process in the current model, including while a process is a zombie. Kernel heap mappings are synchronized into all live address spaces so privilege transitions and kernel stacks remain valid across a context switch.
 
 Process model v1 keeps paging-structure frames below 12 MiB so page directories and page tables remain directly reachable through the bootstrap identity mapping. User pages no longer have that restriction: the temporary mapping window can access and populate arbitrary physical frames managed by the PMM.
 

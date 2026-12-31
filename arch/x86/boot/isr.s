@@ -37,7 +37,30 @@ ISR_NOERR   4
 ISR_NOERR   5
 ISR_NOERR   6
 ISR_NOERR   7
-ISR_ERR     8           #Double fault
+# Vector 8 is a task gate, not a regular interrupt frame.
+.global x86_double_fault_entry
+.extern x86_double_fault_handler
+x86_double_fault_entry:
+    cli
+    cld
+    # CPU pushed the #DF error code on the newly loaded emergency stack.
+    # Preserve it and align the cdecl stack before CALL.
+    pop %eax
+    sub $12, %esp
+    push %eax
+    call x86_double_fault_handler
+1:  hlt
+    jmp 1b
+
+.global x86_trigger_stack_overflow
+x86_trigger_stack_overflow:
+    cli
+    # Switch to the first writable byte of a guarded stack.
+    # PUSH and then exception-frame delivery hit the unmapped guard.
+    mov 4(%esp), %esp
+    pushl $0xDEADBEEF
+2:  hlt
+    jmp 2b
 ISR_NOERR   9
 ISR_ERR     10
 ISR_ERR     11

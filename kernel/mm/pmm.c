@@ -1,303 +1,835 @@
+
+/*
+ * Copyright (c) 2026 José Francisco Nunes Marcondes
+ *
+ * This file is part of Cruzeiro OS,
+ * developed under the Cruzeiro Open Computing Project (COCP).
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 #include <kernel/pmm.h>
 #include <kernel/multiboot2.h>
+#include <kernel/irq_guard.h>
 
-/* Limites de memória gerenciada (512MB) e quantidade máxima de frames de 4KB */
-#define PMM_MAX_MEMORY (512U * 1024U * 1024U)
-#define PMM_MAX_FRAMES (PMM_MAX_MEMORY / PMM_FRAME_SIZE)
+#define PMM_MAX_MEMORY       ARCH_MM_PHYS_LIMIT
+#define PMM_MAX_FRAMES       (PMM_MAX_MEMORY / PMM_FRAME_SIZE)
+#define PMM_BITMAP_SIZE      (PMM_MAX_FRAMES / 8U)
 
-/* Limite físico máximo para alocação de tabelas de paginação (12MB) */
-#define PMM_TABLE_FRAME_LIMIT 0x00C00000U
+#define PMM_LOW_MEMORY       ARCH_MM_LOW_RESERVED_END
+#define PMM_TABLE_FRAME_LIMIT ARCH_MM_TABLE_FRAME_LIMIT
 
-/* Bitmaps de estado: uso geral de frames e marcação específica de tabelas de páginas */
-static uint8_t frame_bitmap[PMM_MAX_FRAMES / 8];
-static uint8_t table_frame_bitmap[PMM_MAX_FRAMES / 8];
+_Static_assert(PMM_FRAME_SIZE != 0U &&
+    (PMM_FRAME_SIZE & (PMM_FRAME_SIZE - 1U)) == 0U,
+    "PMM frame size must be a nonzero power of two");
+_Static_assert(PMM_MAX_MEMORY % PMM_FRAME_SIZE == 0U &&
+    PMM_MAX_FRAMES % 8U == 0U,
+    "PMM bitmap must cover the selected physical address range");
+_Static_assert(PMM_LOW_MEMORY % PMM_FRAME_SIZE == 0U &&
+    PMM_TABLE_FRAME_LIMIT % PMM_FRAME_SIZE == 0U &&
+    PMM_LOW_MEMORY < PMM_TABLE_FRAME_LIMIT &&
+    PMM_TABLE_FRAME_LIMIT <= PMM_MAX_MEMORY,
+    "PMM low and table frame bounds must be aligned and ordered");
+
+/*
+ * Frame state invariants (used, reserved, table, user):
+ * FREE:       0,0,0,0
+ * ALLOCATED:  1,0,0,0
+ * RESERVED:   1,1,0,0
+ * PAGE_TABLE: 1,0,1,0
+ * USER_OWNED: 1,0,0,1
+ */
+
+static uint8_t frame_bitmap[PMM_BITMAP_SIZE];
+static uint8_t reserved_bitmap[PMM_BITMAP_SIZE];
+static uint8_t table_frame_bitmap[PMM_BITMAP_SIZE];
+static uint8_t user_frame_bitmap[PMM_BITMAP_SIZE];
+
 static uint32_t total_frames;
 static uint32_t free_frames;
 
-/* Define o bit correspondente ao frame como ocupado (1) */
-static void set_bit(uint8_t *bitmap, uint32_t frame) {
-    bitmap[frame / 8] |= (uint8_t)(1U << (frame % 8));
+
+/* =========================================================
+ * Bitmap operations
+ * ========================================================= */
+
+static void set_bit(uint8_t *bitmap, uint32_t frame)
+{
+    bitmap[frame / 8U] |=
+        (uint8_t)(1U << (frame % 8U));
 }
 
-/* Limpa o bit correspondente ao frame deixando-o livre (0) */
-static void clear_bit(uint8_t *bitmap, uint32_t frame) {
-    bitmap[frame / 8] &= (uint8_t)~(1U << (frame % 8));
+static void clear_bit(uint8_t *bitmap, uint32_t frame)
+{
+    bitmap[frame / 8U] &=
+        (uint8_t)~(1U << (frame % 8U));
 }
 
-/* Retorna se o bit de um frame está definido */
-static uint8_t test_bit(const uint8_t *bitmap, uint32_t frame) {
-    return (uint8_t)(bitmap[frame / 8] & (1U << (frame % 8)));
+static uint8_t test_bit(
+    const uint8_t *bitmap,
+    uint32_t frame
+)
+{
+    return (uint8_t)(
+        (bitmap[frame / 8U] &
+         (1U << (frame % 8U))) != 0U
+    );
 }
 
-/**
- * Marca uma faixa de endereços físicos como livre (used = 0) ou ocupada (used = 1),
- * ajustando os limites para o alinhamento de página de 4KB (PMM_FRAME_SIZE).
- */
-static void pmm_mark_range(uintptr_t start, uintptr_t end, uint8_t used) {
-    uintptr_t aligned_start = start & ~(uintptr_t)(PMM_FRAME_SIZE - 1U);
-    uintptr_t aligned_end = (end + PMM_FRAME_SIZE - 1U) & ~(uintptr_t)(PMM_FRAME_SIZE - 1U);
 
-    if (aligned_end > (uintptr_t)(total_frames * PMM_FRAME_SIZE)) {
-        aligned_end = (uintptr_t)(total_frames * PMM_FRAME_SIZE);
-    }
+/* =========================================================
+ * Frame state management
+ * ========================================================= */
 
-    for (uintptr_t addr = aligned_start; addr < aligned_end; addr += PMM_FRAME_SIZE) {
-        uint32_t frame = (uint32_t)(addr / PMM_FRAME_SIZE);
-        if (frame >= total_frames) {
-            break;
-        }
-
-        if (used) {
-            if (!test_bit(frame_bitmap, frame)) {
-                set_bit(frame_bitmap, frame);
-                free_frames--;
-            }
-        } else {
-            if (test_bit(frame_bitmap, frame)) {
-                clear_bit(frame_bitmap, frame);
-                free_frames++;
-            }
-        }
-
-        clear_bit(table_frame_bitmap, frame);
-    }
-}
-
-/* Inicialização genérica do PMM assumindo memória contígua a partir de 1MB */
-void pmm_init(uint32_t memory_top_bytes) {
+static void pmm_reset(uint32_t memory_top_bytes)
+{
     if (memory_top_bytes > PMM_MAX_MEMORY) {
         memory_top_bytes = PMM_MAX_MEMORY;
     }
 
     total_frames = memory_top_bytes / PMM_FRAME_SIZE;
-    free_frames = 0;
+    free_frames = 0U;
 
-    /* Marca inicialmente toda a memória como reservada/ocupada (0xFF) */
-    for (uint32_t i = 0; i < sizeof(frame_bitmap); ++i) {
-        frame_bitmap[i] = 0xFF;
-        table_frame_bitmap[i] = 0x00;
+    for (uint32_t i = 0U; i < PMM_BITMAP_SIZE; ++i) {
+        frame_bitmap[i] = 0xFFU;
+        reserved_bitmap[i] = 0xFFU;
+        table_frame_bitmap[i] = 0x00U;
+        user_frame_bitmap[i] = 0x00U;
     }
+}
 
-    if (total_frames == 0) {
+static void pmm_reserve_frame(uint32_t frame)
+{
+    if (frame >= total_frames) {
         return;
     }
 
-    /* Libera a faixa de memória acima de 1MB */
-    pmm_mark_range(0x100000U, (uintptr_t)memory_top_bytes, 0);
+    if (!test_bit(frame_bitmap, frame)) {
+        set_bit(frame_bitmap, frame);
+        --free_frames;
+    }
+
+    set_bit(reserved_bitmap, frame);
+    clear_bit(table_frame_bitmap, frame);
+    clear_bit(user_frame_bitmap, frame);
 }
 
-/**
- * Inicializa o PMM analisando o mapa de memória física do Multiboot2 enviado pelo GRUB.
- * Reserva a área do Kernel, as estruturas do Multiboot2, o primeiro 1MB e os módulos (initrd).
+/*
+ * Initialization only.
+ *
+ * Releases a frame declared available by the boot memory
+ * map. Must not be called after runtime allocation begins.
  */
-void pmm_init_from_multiboot(uint32_t mb_info_addr, uintptr_t kernel_start, uintptr_t kernel_end) {
-    uint32_t total_size = *(uint32_t *)(uintptr_t)mb_info_addr;
-    uintptr_t info_end = (uintptr_t)mb_info_addr + (uintptr_t)total_size;
-    struct multiboot2_tag *tag = (struct multiboot2_tag *)((uintptr_t)mb_info_addr + 8U);
-    uint32_t max_addr = 0;
-
-    pmm_init(PMM_MAX_MEMORY);
-
-    /* Passagem 1: Mapeia as regiões de memória RAM disponíveis informadas pela BIOS/GRUB */
-    while ((uintptr_t)tag < info_end && tag->type != MULTIBOOT2_TAG_END) {
-        if (tag->type == MULTIBOOT2_TAG_MMAP) {
-            struct multiboot2_tag_mmap *mmap = (struct multiboot2_tag_mmap *)tag;
-            uintptr_t entry_ptr = (uintptr_t)mmap->entries;
-            uintptr_t mmap_end = (uintptr_t)mmap + mmap->size;
-
-            while (entry_ptr + mmap->entry_size <= mmap_end) {
-                struct multiboot2_mmap_entry *entry = (struct multiboot2_mmap_entry *)entry_ptr;
-                if (entry->type == MULTIBOOT2_MMAP_AVAILABLE) {
-                    uintptr_t start = (uintptr_t)entry->addr;
-                    uintptr_t end = (uintptr_t)(entry->addr + entry->len);
-
-                    if (end > PMM_MAX_MEMORY) {
-                        end = PMM_MAX_MEMORY;
-                    }
-
-                    if (end > start) {
-                        pmm_mark_range(start, end, 0);
-                        if (end > max_addr) {
-                            max_addr = (uint32_t)end;
-                        }
-                    }
-                }
-
-                entry_ptr += mmap->entry_size;
-            }
-        }
-
-        tag = (struct multiboot2_tag *)(((uintptr_t)tag + tag->size + 7U) & ~(uintptr_t)7U);
-    }
-
-    if (max_addr != 0) {
-        total_frames = max_addr / PMM_FRAME_SIZE;
-    }
-
-    /*
-     * Passagem 2: Preserva os módulos do Multiboot2 (como o arquivo TAR do initrd).
-     * Deve ser feito após o mmap para impedir que um bloco AVAILABLE libere essas áreas.
-     */
-    tag = (struct multiboot2_tag *)((uintptr_t)mb_info_addr + 8U);
-    while ((uintptr_t)tag < info_end &&
-           tag->type != MULTIBOOT2_TAG_END) {
-        if (tag->type == MULTIBOOT2_TAG_MODULE) {
-            struct multiboot2_tag_module *module =
-                (struct multiboot2_tag_module *)tag;
-
-            if (module->mod_end > module->mod_start) {
-                pmm_mark_range(
-                    (uintptr_t)module->mod_start,
-                    (uintptr_t)module->mod_end,
-                    1
-                );
-            }
-        }
-
-        tag = (struct multiboot2_tag *)(
-            ((uintptr_t)tag + tag->size + 7U) &
-            ~(uintptr_t)7U
-        );
-    }
-
-    /* Protege o primeiro 1MB de memória (Real Mode / IVT / BDA / VGA video) */
-    pmm_mark_range(0, 0x100000U, 1);
-
-    /* Protege a imagem ELF do Kernel e o bloco de informações do Multiboot2 */
-    pmm_mark_range(kernel_start, kernel_end, 1);
-    pmm_mark_range((uintptr_t)mb_info_addr, info_end, 1);
-}
-
-/* Aloca o primeiro frame de 4KB livre encontrado na memória física */
-uint32_t pmm_alloc_frame(void) {
-    if (free_frames == 0) {
-        return 0;
-    }
-
-    for (uint32_t frame = 0; frame < total_frames; ++frame) {
-        if (!test_bit(frame_bitmap, frame)) {
-            set_bit(frame_bitmap, frame);
-            clear_bit(table_frame_bitmap, frame);
-            free_frames--;
-            return frame * PMM_FRAME_SIZE;
-        }
-    }
-
-    return 0;
-}
-
-/* Aloca um frame obrigatoriamente abaixo do limite de endereço especificado (limit_addr) */
-uint32_t pmm_alloc_frame_below(uint32_t limit_addr) {
-    uint32_t max_frame;
-
-    if (free_frames == 0U || limit_addr < PMM_FRAME_SIZE) {
-        return 0U;
-    }
-
-    max_frame = limit_addr / PMM_FRAME_SIZE;
-    if (max_frame > total_frames) {
-        max_frame = total_frames;
-    }
-
-    for (uint32_t frame = 0U; frame < max_frame; ++frame) {
-        if (!test_bit(frame_bitmap, frame)) {
-            set_bit(frame_bitmap, frame);
-            clear_bit(table_frame_bitmap, frame);
-            free_frames--;
-            return frame * PMM_FRAME_SIZE;
-        }
-    }
-
-    return 0U;
-}
-
-/* Aloca um frame obrigatoriamente acima do endereço físico mínimo fornecido */
-uint32_t pmm_alloc_frame_above(uint32_t min_addr) {
-    uint32_t start_frame;
-
-    if (free_frames == 0U) {
-        return 0U;
-    }
-
-    start_frame = min_addr / PMM_FRAME_SIZE;
-    if ((min_addr % PMM_FRAME_SIZE) != 0U) {
-        start_frame++;
-    }
-
-    if (start_frame >= total_frames) {
-        return 0U;
-    }
-
-    for (uint32_t frame = start_frame; frame < total_frames; ++frame) {
-        if (!test_bit(frame_bitmap, frame)) {
-            set_bit(frame_bitmap, frame);
-            clear_bit(table_frame_bitmap, frame);
-            free_frames--;
-            return frame * PMM_FRAME_SIZE;
-        }
-    }
-
-    return 0U;
-}
-
-/* Devolve um frame físico previamente alocado ao pool de páginas livres */
-void pmm_free_frame(uint32_t frame_addr) {
-    uint32_t frame = frame_addr / PMM_FRAME_SIZE;
-
+static void pmm_make_frame_available(uint32_t frame)
+{
     if (frame >= total_frames) {
         return;
     }
 
     if (test_bit(frame_bitmap, frame)) {
         clear_bit(frame_bitmap, frame);
-        clear_bit(table_frame_bitmap, frame);
-        free_frames++;
+        ++free_frames;
+    }
+
+    clear_bit(reserved_bitmap, frame);
+    clear_bit(table_frame_bitmap, frame);
+    clear_bit(user_frame_bitmap, frame);
+}
+
+static uint8_t pmm_valid_frame_address(uint32_t addr)
+{
+    if ((addr % PMM_FRAME_SIZE) != 0U) {
+        return 0U;
+    }
+
+    if (addr == 0U) {
+        return 0U;
+    }
+
+    return (uint8_t)(
+        addr / PMM_FRAME_SIZE < total_frames
+    );
+}
+
+
+/* =========================================================
+ * Physical memory ranges
+ * ========================================================= */
+
+/*
+ * All ranges use half-open intervals: [start, end).
+ *
+ * Reservation rounds outward.
+ * Availability rounds inward.
+ */
+static void pmm_mark_range(
+    uint64_t start,
+    uint64_t end,
+    uint8_t reserved
+)
+{
+    const uint64_t limit =
+        (uint64_t)total_frames * PMM_FRAME_SIZE;
+
+    const uint64_t mask =
+        (uint64_t)PMM_FRAME_SIZE - 1U;
+
+    if (start >= end || start >= limit) {
+        return;
+    }
+
+    if (end > limit) {
+        end = limit;
+    }
+
+    if (reserved) {
+        start &= ~mask;
+        end = (end + mask) & ~mask;
+    } else {
+        start = (start + mask) & ~mask;
+        end &= ~mask;
+    }
+
+    for (uint64_t addr = start;
+         addr < end;
+         addr += PMM_FRAME_SIZE) {
+
+        uint32_t frame =
+            (uint32_t)(addr / PMM_FRAME_SIZE);
+
+        if (reserved) {
+            pmm_reserve_frame(frame);
+        } else {
+            pmm_make_frame_available(frame);
+        }
     }
 }
 
-/* Aloca um frame exclusivo para tabelas de paginação (Page Directories / Tables) abaixo de 12MB */
-uint32_t pmm_alloc_table_frame(void) {
-    uint32_t frame_addr = pmm_alloc_frame_below(PMM_TABLE_FRAME_LIMIT);
-    uint32_t frame;
-
-    if (frame_addr == 0) {
-        return 0;
+/*
+ * Computes the end of a physical range without allowing
+ * an overflowing uint64_t addition to wrap around.
+ */
+static uint64_t pmm_range_end(
+    uint64_t start,
+    uint64_t length
+)
+{
+    if (length > UINT64_MAX - start) {
+        return UINT64_MAX;
     }
 
-    frame = frame_addr / PMM_FRAME_SIZE;
-    set_bit(table_frame_bitmap, frame);
-    return frame_addr;
+    return start + length;
 }
 
-/* Libera um frame que foi alocado para estruturas de tabelas de páginas */
-void pmm_free_table_frame(uint32_t frame_addr) {
+
+/* =========================================================
+ * Multiboot2 validation
+ * ========================================================= */
+
+static uint8_t pmm_mb_validate(
+    uintptr_t base,
+    uintptr_t *info_end
+)
+{
+    if (base == 0U || (base & 7U) != 0U) {
+        return 0U;
+    }
+
+    if (base > UINTPTR_MAX - 8U) {
+        return 0U;
+    }
+
+    uint32_t size = *(const uint32_t *)base;
+
+    if (size < 16U || (size & 7U) != 0U) {
+        return 0U;
+    }
+
+    if ((uintptr_t)size > UINTPTR_MAX - base) {
+        return 0U;
+    }
+
+    *info_end = base + (uintptr_t)size;
+
+    return 1U;
+}
+
+static uint8_t pmm_mb_validate_tag(
+    const struct multiboot2_tag *tag,
+    uintptr_t info_end
+)
+{
+    uintptr_t addr = (uintptr_t)tag;
+
+    if (addr > info_end ||
+        info_end - addr < sizeof(*tag)) {
+
+        return 0U;
+    }
+
+    if (tag->size < sizeof(*tag)) {
+        return 0U;
+    }
+
+    if ((uintptr_t)tag->size > info_end - addr) {
+        return 0U;
+    }
+
+    return 1U;
+}
+
+static uintptr_t pmm_mb_next_tag(
+    const struct multiboot2_tag *tag
+)
+{
+    uintptr_t end =
+        (uintptr_t)tag + tag->size;
+
+    if (end > UINTPTR_MAX - 7U) {
+        return 0U;
+    }
+
+    return (end + 7U) & ~(uintptr_t)7U;
+}
+
+static uint8_t pmm_mb_validate_mmap(
+    const struct multiboot2_tag_mmap *mmap
+)
+{
+    if (mmap->size < sizeof(*mmap)) {
+        return 0U;
+    }
+
+    if (mmap->entry_size <
+        sizeof(struct multiboot2_mmap_entry)) {
+
+        return 0U;
+    }
+
+    if (mmap->entry_version != 0U) {
+        return 0U;
+    }
+
+    uint32_t payload =
+        mmap->size - (uint32_t)sizeof(*mmap);
+
+    if ((payload % mmap->entry_size) != 0U) {
+        return 0U;
+    }
+
+    return 1U;
+}
+
+
+/* =========================================================
+ * Multiboot2 memory discovery
+ * ========================================================= */
+
+enum pmm_mb_pass {
+    PMM_MB_DISCOVER,
+    PMM_MB_AVAILABLE,
+    PMM_MB_RESERVED
+};
+
+static void pmm_mb_process_mmap(
+    const struct multiboot2_tag_mmap *mmap,
+    enum pmm_mb_pass pass,
+    uint32_t *max_addr
+)
+{
+    uint32_t offset = (uint32_t)sizeof(*mmap);
+
+    while (offset < mmap->size) {
+
+        const struct multiboot2_mmap_entry *entry =
+            (const struct multiboot2_mmap_entry *)(
+                (const uint8_t *)mmap + offset
+            );
+
+        uint64_t start = entry->addr;
+
+        uint64_t end = pmm_range_end(
+            start,
+            entry->len
+        );
+
+        if (end > PMM_MAX_MEMORY) {
+            end = PMM_MAX_MEMORY;
+        }
+
+        if (start < end) {
+            switch (pass) {
+
+            case PMM_MB_DISCOVER:
+
+                if (entry->type ==
+                    MULTIBOOT2_MMAP_AVAILABLE) {
+
+                    if (end > *max_addr) {
+                        *max_addr = (uint32_t)end;
+                    }
+                }
+
+                break;
+
+            case PMM_MB_AVAILABLE:
+
+                if (entry->type ==
+                    MULTIBOOT2_MMAP_AVAILABLE) {
+
+                    pmm_mark_range(start, end, 0U);
+                }
+
+                break;
+
+            case PMM_MB_RESERVED:
+
+                if (entry->type !=
+                    MULTIBOOT2_MMAP_AVAILABLE) {
+
+                    pmm_mark_range(start, end, 1U);
+                }
+
+                break;
+            }
+        }
+
+        offset += mmap->entry_size;
+    }
+}
+
+static uint8_t pmm_mb_walk(
+    uintptr_t base,
+    uintptr_t info_end,
+    enum pmm_mb_pass pass,
+    uint32_t *max_addr
+)
+{
+    uintptr_t cursor = base + 8U;
+
+    uint8_t found_mmap = 0U;
+
+    while (cursor < info_end) {
+
+        const struct multiboot2_tag *tag =
+            (const struct multiboot2_tag *)cursor;
+
+        if (!pmm_mb_validate_tag(tag, info_end)) {
+            return 0U;
+        }
+
+        if (tag->type == MULTIBOOT2_TAG_END) {
+
+            if (tag->size != 8U ||
+                info_end - cursor != 8U) {
+
+                return 0U;
+            }
+
+            return found_mmap;
+        }
+
+        if (tag->type == MULTIBOOT2_TAG_MMAP) {
+
+            const struct multiboot2_tag_mmap *mmap =
+                (const struct multiboot2_tag_mmap *)tag;
+
+            if (!pmm_mb_validate_mmap(mmap)) {
+                return 0U;
+            }
+
+            found_mmap = 1U;
+
+            pmm_mb_process_mmap(
+                mmap,
+                pass,
+                max_addr
+            );
+        }
+
+        if (tag->type == MULTIBOOT2_TAG_MODULE) {
+
+            if (tag->size <
+                sizeof(struct multiboot2_tag_module)) {
+
+                return 0U;
+            }
+
+            const struct multiboot2_tag_module *module =
+                (const struct multiboot2_tag_module *)tag;
+
+            if (module->mod_end < module->mod_start) {
+                return 0U;
+            }
+
+            if (pass == PMM_MB_RESERVED) {
+
+                pmm_mark_range(
+                    module->mod_start,
+                    module->mod_end,
+                    1U
+                );
+            }
+        }
+
+        uintptr_t next = pmm_mb_next_tag(tag);
+
+        if (next <= cursor || next > info_end) {
+            return 0U;
+        }
+
+        cursor = next;
+    }
+
+    /* A valid Multiboot2 structure must end with an END tag. */
+    return 0U;
+}
+
+
+/* =========================================================
+ * Public initialization
+ * ========================================================= */
+
+/*
+ * Legacy contiguous-memory initialization.
+ *
+ * The caller is responsible for ensuring that the
+ * supplied physical memory range is actually usable.
+ *
+ * Kept for compatibility with the experimental x86_64
+ * initialization and standalone testing.
+ */
+void pmm_init(uint32_t memory_top_bytes)
+{
+    pmm_reset(memory_top_bytes);
+
+    pmm_mark_range(
+        PMM_LOW_MEMORY,
+        (uint64_t)total_frames * PMM_FRAME_SIZE,
+        0U
+    );
+}
+
+void pmm_init_from_multiboot(
+    uint32_t mb_info_addr,
+    uintptr_t kernel_start,
+    uintptr_t kernel_end
+)
+{
+    uintptr_t base = (uintptr_t)mb_info_addr;
+    uintptr_t info_end;
+    uint32_t max_addr = 0U;
+
+    /*
+     * Fail closed: no physical memory is made available
+     * until the boot information has been validated.
+     */
+    pmm_reset(0U);
+
+    if (kernel_start >= kernel_end) {
+        return;
+    }
+
+    if (!pmm_mb_validate(base, &info_end)) {
+        return;
+    }
+
+    /*
+     * Pass 1: validate tags and determine the upper limit
+     * of manageable physical memory.
+     */
+    if (!pmm_mb_walk(
+            base,
+            info_end,
+            PMM_MB_DISCOVER,
+            &max_addr)) {
+
+        return;
+    }
+
+    if (max_addr == 0U) {
+        return;
+    }
+
+    pmm_reset(max_addr);
+
+    /*
+     * Pass 2: release only complete frames inside
+     * explicitly available memory ranges.
+     */
+    if (!pmm_mb_walk(
+            base,
+            info_end,
+            PMM_MB_AVAILABLE,
+            &max_addr)) {
+
+        pmm_reset(0U);
+        return;
+    }
+
+    /*
+     * Pass 3: reservations override available regions,
+     * regardless of their ordering in the memory map.
+     */
+    if (!pmm_mb_walk(
+            base,
+            info_end,
+            PMM_MB_RESERVED,
+            &max_addr)) {
+
+        pmm_reset(0U);
+        return;
+    }
+
+    /* Real mode, firmware and legacy hardware regions. */
+    pmm_mark_range(0U, PMM_LOW_MEMORY, 1U);
+
+    /* Kernel image, including its static PMM bitmaps. */
+    pmm_mark_range(kernel_start, kernel_end, 1U);
+
+    /* Multiboot2 information structure. */
+    pmm_mark_range(base, info_end, 1U);
+}
+
+
+/* =========================================================
+ * Unified frame allocation
+ * ========================================================= */
+
+static uint32_t pmm_alloc_range_locked(
+    uint32_t first,
+    uint32_t last,
+    uint8_t page_table
+)
+{
+    if (free_frames == 0U) {
+        return 0U;
+    }
+
+    if (last > total_frames) {
+        last = total_frames;
+    }
+
+    if (first >= last) {
+        return 0U;
+    }
+
+    for (uint32_t frame = first;
+         frame < last;
+         ++frame) {
+
+        if (test_bit(frame_bitmap, frame)) {
+            continue;
+        }
+
+        if (test_bit(reserved_bitmap, frame)) {
+            continue;
+        }
+
+        set_bit(frame_bitmap, frame);
+        clear_bit(user_frame_bitmap, frame);
+
+        if (page_table) {
+            set_bit(table_frame_bitmap, frame);
+        } else {
+            clear_bit(table_frame_bitmap, frame);
+        }
+
+        --free_frames;
+
+        return frame * PMM_FRAME_SIZE;
+    }
+
+    return 0U;
+}
+
+static uint32_t pmm_alloc_range(uint32_t first, uint32_t last, uint8_t page_table)
+{
+    uintptr_t irq = irq_guard_enter();
+    uint32_t frame = pmm_alloc_range_locked(first, last, page_table);
+    irq_guard_leave(irq);
+    return frame;
+}
+
+uint32_t pmm_alloc_frame(void)
+{
+    return pmm_alloc_range(
+        0U,
+        total_frames,
+        0U
+    );
+}
+
+uint32_t pmm_alloc_frame_below(uint32_t limit_addr)
+{
+    return pmm_alloc_range(
+        0U,
+        limit_addr / PMM_FRAME_SIZE,
+        0U
+    );
+}
+
+uint32_t pmm_alloc_frame_above(uint32_t min_addr)
+{
+    uint32_t first = min_addr / PMM_FRAME_SIZE;
+
+    if ((min_addr % PMM_FRAME_SIZE) != 0U) {
+        ++first;
+    }
+
+    return pmm_alloc_range(
+        first,
+        total_frames,
+        0U
+    );
+}
+
+uint32_t pmm_alloc_table_frame(void)
+{
+    return pmm_alloc_range(
+        0U,
+        PMM_TABLE_FRAME_LIMIT / PMM_FRAME_SIZE,
+        1U
+    );
+}
+
+
+/* =========================================================
+ * Frame deallocation
+ * ========================================================= */
+
+static void pmm_release_frame_locked(
+    uint32_t frame_addr,
+    uint8_t page_table,
+    uint8_t user_owned
+)
+{
+    if (!pmm_valid_frame_address(frame_addr)) {
+        return;
+    }
+
     uint32_t frame = frame_addr / PMM_FRAME_SIZE;
 
-    if (frame >= total_frames) {
+    /* Permanently reserved frames cannot be released. */
+    if (test_bit(reserved_bitmap, frame)) {
+        return;
+    }
+
+    /* Ignore duplicate frees. */
+    if (!test_bit(frame_bitmap, frame)) {
+        return;
+    }
+
+    /*
+     * Prevent ordinary frames from being released as
+     * page tables and vice versa.
+     */
+    if (test_bit(table_frame_bitmap, frame) != page_table ||
+        test_bit(user_frame_bitmap, frame) != user_owned) {
         return;
     }
 
     clear_bit(table_frame_bitmap, frame);
-    pmm_free_frame(frame_addr);
+    clear_bit(user_frame_bitmap, frame);
+    clear_bit(frame_bitmap, frame);
+
+    ++free_frames;
 }
 
-/* Verifica se determinado frame físico está marcado como estrutura de tabela de páginas */
-uint8_t pmm_is_table_frame(uint32_t frame_addr) {
-    uint32_t frame = frame_addr / PMM_FRAME_SIZE;
+void pmm_free_frame(uint32_t frame_addr)
+{
+    uintptr_t irq = irq_guard_enter();
+    pmm_release_frame_locked(frame_addr, 0U, 0U);
+    irq_guard_leave(irq);
+}
 
-    if (frame >= total_frames) {
-        return 0;
+void pmm_free_table_frame(uint32_t frame_addr)
+{
+    uintptr_t irq = irq_guard_enter();
+    pmm_release_frame_locked(frame_addr, 1U, 0U);
+    irq_guard_leave(irq);
+}
+
+/* Transfer an allocated ordinary frame to one private userspace mapping. */
+int pmm_claim_user_frame(uint32_t frame_addr)
+{
+    uintptr_t irq = irq_guard_enter();
+    int result = -1;
+    if (pmm_valid_frame_address(frame_addr)) {
+        uint32_t frame = frame_addr / PMM_FRAME_SIZE;
+        if (test_bit(frame_bitmap, frame) &&
+            !test_bit(reserved_bitmap, frame) &&
+            !test_bit(table_frame_bitmap, frame) &&
+            !test_bit(user_frame_bitmap, frame)) {
+            set_bit(user_frame_bitmap, frame);
+            result = 0;
+        }
+    }
+    irq_guard_leave(irq);
+    return result;
+}
+
+/* Cancel a claim after failed publication without freeing caller-owned data. */
+int pmm_unclaim_user_frame(uint32_t frame_addr)
+{
+    uintptr_t irq = irq_guard_enter();
+    int result = -1;
+    if (pmm_valid_frame_address(frame_addr)) {
+        uint32_t frame = frame_addr / PMM_FRAME_SIZE;
+        if (test_bit(user_frame_bitmap, frame)) {
+            clear_bit(user_frame_bitmap, frame);
+            result = 0;
+        }
+    }
+    irq_guard_leave(irq);
+    return result;
+}
+
+void pmm_free_user_frame(uint32_t frame_addr)
+{
+    uintptr_t irq = irq_guard_enter();
+    pmm_release_frame_locked(frame_addr, 0U, 1U);
+    irq_guard_leave(irq);
+}
+
+uint8_t pmm_is_user_frame(uint32_t frame_addr)
+{
+    if (!pmm_valid_frame_address(frame_addr)) {
+        return 0U;
+    }
+    return test_bit(user_frame_bitmap, frame_addr / PMM_FRAME_SIZE);
+}
+
+uint8_t pmm_is_table_frame(uint32_t frame_addr)
+{
+    if (!pmm_valid_frame_address(frame_addr)) {
+        return 0U;
     }
 
-    return (uint8_t)(test_bit(table_frame_bitmap, frame) != 0U);
+    return test_bit(
+        table_frame_bitmap,
+        frame_addr / PMM_FRAME_SIZE
+    );
 }
 
-/* Retorna a quantidade total de frames de 4KB livres na memória física */
-uint32_t pmm_free_frame_count(void) {
+
+/* =========================================================
+ * Statistics
+ * ========================================================= */
+
+uint32_t pmm_free_frame_count(void)
+{
     return free_frames;
 }
 
-/* Retorna a quantidade total de frames de 4KB gerenciados pelo PMM */
-uint32_t pmm_total_frame_count(void) {
+uint32_t pmm_total_frame_count(void)
+{
     return total_frames;
 }
+
+
+
+
+
+
+

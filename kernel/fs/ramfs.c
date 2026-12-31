@@ -1,34 +1,9 @@
 #include <kernel/ramfs.h>
 #include <kernel/kmalloc.h>
-
-/* Tamanho do bloco padrão da especificação do formato TAR (512 bytes) */
-#define TAR_BLOCK_SIZE 512U
+#include <kernel/initrd.h>
 
 /* Capacidade inicial em bytes para novos arquivos criados dinamicamente no RAMFS */
 #define RAMFS_NEW_FILE_CAPACITY 256U
-
-/**
- * Layout do cabeçalho de um arquivo dentro de um arquivo de arquivo TAR (POSIX ustar).
- */
-struct tar_header {
-    char name[100];     // Nome ou caminho do arquivo
-    char mode[8];       // Permissões em Octal
-    char uid[8];        // User ID em Octal
-    char gid[8];        // Group ID em Octal
-    char size[12];      // Tamanho do arquivo em bytes (Octal)
-    char mtime[12];     // Data de modificação (Octal)
-    char checksum[8];   // Checksum do cabeçalho
-    char typeflag;      // Tipo de entrada ('0': Arquivo normal, '5': Diretório)
-    char linkname[100]; // Nome do link simbólico/hardlink
-    char magic[6];      // Assinatura "ustar"
-    char version[2];    // Versão do formato ustar
-    char uname[32];     // Nome do usuário
-    char gname[32];     // Nome do grupo
-    char devmajor[8];   // Dispositivo Major
-    char devminor[8];   // Dispositivo Minor
-    char prefix[155];   // Prefixo do caminho longo
-    char pad[12];       // Padding para alinhar a 512 bytes
-};
 
 /**
  * Estrutura privada estendida de um nó do RAMFS (armazenada em fs_node_t.device).
@@ -105,49 +80,6 @@ static void str_copy_limit(char *dst, const char *src, uint32_t limit) {
     }
 
     dst[i] = 0;
-}
-
-/* Copia o nome de uma entrada TAR para o nó VFS respeitando o limite VFS_NAME_MAX */
-static void tar_name_copy(char dst[VFS_NAME_MAX], const char *src, uint32_t src_limit) {
-    uint32_t i = 0U;
-
-    while (i < src_limit && src[i] != 0 && i + 1U < VFS_NAME_MAX) {
-        dst[i] = src[i];
-        i++;
-    }
-
-    dst[i] = 0;
-}
-
-/* Converte uma representação em texto Octal (usada nos cabeçalhos TAR) para um inteiro de 32 bits */
-static uint32_t oct_to_u32(const char *oct, uint32_t len) {
-    uint32_t out = 0U;
-
-    for (uint32_t i = 0U; i < len; ++i) {
-        char c = oct[i];
-
-        if (c == 0 || c == ' ') {
-            break;
-        }
-
-        if (c < '0' || c > '7') {
-            break;
-        }
-
-        out = (out << 3) + (uint32_t)(c - '0');
-    }
-
-    return out;
-}
-
-/* Verifica se um bloco de 512 bytes contém apenas zeros (marcação de fim do arquivo TAR) */
-static uint8_t tar_is_zero_block(const uint8_t *blk) {
-    for (uint32_t i = 0U; i < TAR_BLOCK_SIZE; ++i) {
-        if (blk[i] != 0U) {
-            return 0U;
-        }
-    }
-    return 1U;
 }
 
 /* Extrai o próximo componente delimitado por barra ('/') de uma string de caminho */
@@ -603,7 +535,7 @@ static int ramfs_add_tar_path(const char *path, uint8_t directory, uintptr_t dat
         }
 
         if (child != 0) {
-            return 0;
+            return directory && (child->node.flags & FS_DIRECTORY) ? 0 : -1;
         }
 
         child = ramfs_create_entry(
@@ -621,7 +553,7 @@ static int ramfs_add_tar_path(const char *path, uint8_t directory, uintptr_t dat
 }
 
 /* Cria os diretórios raiz padrão da hierarquia de sistemas UNIX no VFS */
-static void ramfs_create_standard_root(void) {
+static int ramfs_create_standard_root(void) {
     static const char *const dirs[] = {
         "/bin",
         "/dev",
@@ -632,17 +564,16 @@ static void ramfs_create_standard_root(void) {
     };
 
     for (uint32_t i = 0U; i < (uint32_t)(sizeof(dirs) / sizeof(dirs[0])); ++i) {
-        (void)vfs_create(dirs[i], FS_DIRECTORY);
+        if (!vfs_create(dirs[i], FS_DIRECTORY)) return -1;
     }
+    return 0;
 }
 
 /**
  * Inicializa o RAMFS, define o nó raiz ("/") no VFS, monta a estrutura de diretórios padrão
  * e analisa (parse) a imagem TAR em memória delimitada por 'start' e 'end'.
  */
-void init_ramfs(uintptr_t start, uintptr_t end) {
-    uintptr_t p = start;
-
+const char *init_ramfs(uintptr_t start, uintptr_t end) {
     mem_zero((uint8_t *)&ramfs_root_entry, (uint32_t)sizeof(ramfs_root_entry));
     str_copy_limit(ramfs_root_entry.node.name, "/", sizeof(ramfs_root_entry.node.name));
 
@@ -656,34 +587,14 @@ void init_ramfs(uintptr_t start, uintptr_t end) {
     ramfs_root_entry.node.device = &ramfs_root_entry;
 
     vfs_set_root(&ramfs_root_entry.node);
-    ramfs_create_standard_root();
+    if (ramfs_create_standard_root() != 0)
+        return "initrd: RAMFS root creation failed";
 
-    /* Varre a imagem TAR pré-carregada e extrai os cabeçalhos de arquivo */
-    while (p + TAR_BLOCK_SIZE <= end) {
-        struct tar_header *hdr = (struct tar_header *)(uintptr_t)p;
-        uint32_t file_size;
-        uint32_t blocks;
-        char path[VFS_NAME_MAX];
-
-        if (tar_is_zero_block((const uint8_t *)hdr)) {
-            break;
-        }
-
-        file_size = oct_to_u32(hdr->size, sizeof(hdr->size));
-        blocks = (file_size + TAR_BLOCK_SIZE - 1U) / TAR_BLOCK_SIZE;
-        tar_name_copy(path, hdr->name, sizeof(hdr->name));
-
-        if (path[0] != 0) {
-            (void)ramfs_add_tar_path(
-                path,
-                (uint8_t)(hdr->typeflag == '5'),
-                p + TAR_BLOCK_SIZE,
-                file_size
-            );
-        }
-
-        p += TAR_BLOCK_SIZE + ((uintptr_t)blocks * TAR_BLOCK_SIZE);
-    }
+    /* Empty in-memory filesystem for host fixtures, never the x86 boot path. */
+    if (start == 0 && end == 0) return 0;
+    if (start == 0 || end <= start || end - start > UINT32_MAX)
+        return "initrd: invalid module bounds";
+    return initrd_load((const uint8_t *)start, (uint32_t)(end - start), ramfs_add_tar_path);
 }
 
 /* Retorna o nó VFS (fs_node_t) do diretório raiz do RAMFS */

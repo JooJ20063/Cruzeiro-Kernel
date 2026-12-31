@@ -2,10 +2,21 @@
 #include <kernel/pmm.h>
 #include <kernel/vmm.h>
 #include <kernel/task.h>
+#include <kernel/assert.h>
+#include <kernel/irq_guard.h>
+#include <kernel/kmalloc.h>
+#include <kernel/mm_test.h>
 
 #define ELF32_ADDR_MAX 0xFFFFFFFFU
 #define ELF32_USER_STACK_PAGES 4U
 #define ELF32_USER_STACK_TOP VMM_USER_MAX_ADDR
+#define ELF32_USER_STACK_BOTTOM \
+    (ELF32_USER_STACK_TOP - ELF32_USER_STACK_PAGES * VMM_PAGE_SIZE)
+#define ELF32_USER_STACK_GUARD (ELF32_USER_STACK_BOTTOM - VMM_PAGE_SIZE)
+
+_Static_assert(ELF32_USER_STACK_GUARD >= VMM_USER_MIN_ADDR &&
+               ELF32_USER_STACK_TOP % VMM_PAGE_SIZE == 0U,
+               "ELF stack and guard must fit in the user address range");
 
 /* Validação em tempo de compilação do tamanho dos cabeçalhos da especificação ELF32 */
 _Static_assert(sizeof(elf32_ehdr_t) == 52U, "ELF32 header size mismatch");
@@ -144,6 +155,11 @@ static int elf32_validate_user_load_range(
         return ELF32_ERR_SEGMENT_USER_RANGE;
     }
 
+    /* PT_LOAD may end at, but never overlap, the reserved guard + stack. */
+    if (page_end > ELF32_USER_STACK_GUARD) {
+        return ELF32_ERR_STACK_CONFLICT;
+    }
+
     if (page_start_out != 0) {
         *page_start_out = page_start;
     }
@@ -157,7 +173,7 @@ static int elf32_validate_user_load_range(
 
 /* Aloca e mapeia frames de memória no VMM para suportar as páginas do segmento de carga */
 static int elf32_map_load_segment_pages(
-    uint32_t cr3,
+    vmm_space_t space,
     const elf32_phdr_t *program_header,
     uint32_t *mapped_page_count
 ) {
@@ -189,7 +205,7 @@ static int elf32_map_load_segment_pages(
          addr < page_end;
          addr += VMM_PAGE_SIZE) {
         uintptr_t existing =
-            vmm_translate_address_space(cr3, addr);
+            vmm_translate_address_space(space, addr);
 
         if (existing == 0U) {
             uint32_t frame = pmm_alloc_frame();
@@ -203,13 +219,11 @@ static int elf32_map_load_segment_pages(
                 return ELF32_ERR_SEGMENT_ZERO;
             }
 
-            if (vmm_map_user_page(
-                    cr3,
-                    addr,
-                    frame,
-                    map_flags) != 0) {
+            int mapped = vmm_map_user_page(space, addr, frame, map_flags);
+            if (mapped != 0) {
                 pmm_free_frame(frame);
-                return ELF32_ERR_MAP_FAILED;
+                /* The private address space is registered; -1 here is table-frame OOM. */
+                return mapped == -1 ? ELF32_ERR_NO_MEMORY : ELF32_ERR_MAP_FAILED;
             }
 
             if (mapped_page_count != 0) {
@@ -219,7 +233,7 @@ static int elf32_map_load_segment_pages(
             uint32_t current_flags = 0U;
 
             if (vmm_get_page_flags_address_space(
-                    cr3,
+                    space,
                     addr,
                     &current_flags) != 0) {
                 return ELF32_ERR_PAGE_FLAGS;
@@ -233,7 +247,7 @@ static int elf32_map_load_segment_pages(
             if ((map_flags & VMM_PAGE_RW) != 0U &&
                 (current_flags & VMM_PAGE_RW) == 0U) {
                 if (vmm_set_user_page_flags(
-                        cr3,
+                        space,
                         addr,
                         VMM_PAGE_RW) != 0) {
                     return ELF32_ERR_PAGE_FLAGS;
@@ -248,7 +262,7 @@ static int elf32_map_load_segment_pages(
 /* Copia o conteúdo bruto do arquivo ELF para as páginas do espaço virtual de usuário */
 static int elf32_copy_virtual_range(
     fs_node_t *node,
-    uint32_t cr3,
+    vmm_space_t space,
     uint32_t file_offset,
     uint32_t virt_addr,
     uint32_t size
@@ -271,7 +285,7 @@ static int elf32_copy_virtual_range(
                 )
             );
         uintptr_t phys =
-            vmm_translate_address_space(cr3, target);
+            vmm_translate_address_space(space, target);
 
         if (phys == 0U) {
             return ELF32_ERR_MAP_FAILED;
@@ -302,7 +316,7 @@ static int elf32_copy_virtual_range(
 
 /* Preenche com zeros o restante do segmento reservado em memória (ex: seção .bss) */
 static int elf32_zero_virtual_range(
-    uint32_t cr3,
+    vmm_space_t space,
     uint32_t virt_addr,
     uint32_t size
 ) {
@@ -316,7 +330,7 @@ static int elf32_zero_virtual_range(
         uint32_t chunk =
             elf32_min_u32(remaining, page_remaining);
         uintptr_t phys =
-            vmm_translate_address_space(cr3, target);
+            vmm_translate_address_space(space, target);
 
         if (phys == 0U) {
             return ELF32_ERR_MAP_FAILED;
@@ -336,7 +350,7 @@ static int elf32_zero_virtual_range(
 /* Popula o segmento de carga na memória virtual copiando os bytes e zerando a área .bss */
 static int elf32_populate_load_segment(
     fs_node_t *node,
-    uint32_t cr3,
+    vmm_space_t space,
     const elf32_phdr_t *program_header
 ) {
     int status;
@@ -344,7 +358,7 @@ static int elf32_populate_load_segment(
     if (program_header->p_filesz != 0U) {
         status = elf32_copy_virtual_range(
             node,
-            cr3,
+            space,
             program_header->p_offset,
             program_header->p_vaddr,
             program_header->p_filesz
@@ -357,7 +371,7 @@ static int elf32_populate_load_segment(
     /* Zera a diferença entre o tamanho na memória (p_memsz) e no arquivo (p_filesz) */
     if (program_header->p_memsz > program_header->p_filesz) {
         status = elf32_zero_virtual_range(
-            cr3,
+            space,
             program_header->p_vaddr +
                 program_header->p_filesz,
             program_header->p_memsz -
@@ -594,6 +608,11 @@ int elf32_validate_program_headers(
                 continue;
             }
 
+            status = elf32_validate_user_load_range(&program_header, 0, 0);
+            if (status != ELF32_OK) {
+                return status;
+            }
+
             if (image.load_segment_count == 0U ||
                 program_header.p_vaddr < image.lowest_vaddr) {
                 image.lowest_vaddr = program_header.p_vaddr;
@@ -651,7 +670,7 @@ int elf32_inspect(
     );
 }
 
-/* Cria um novo espaço de endereçamento (CR3) e carrega todos os segmentos PT_LOAD na memória virtual */
+/* Cria um novo espaço de endereçamento e carrega todos os segmentos PT_LOAD na memória virtual */
 int elf32_load_image(
     fs_node_t *node,
     elf32_loaded_image_t *loaded_out
@@ -670,38 +689,8 @@ int elf32_load_image(
         return status;
     }
 
-    for (uint32_t i = 0U;
-         i < (uint32_t)header.e_phnum;
-         ++i) {
-        elf32_phdr_t program_header;
-
-        status = elf32_read_program_header_unchecked(
-            node,
-            &header,
-            i,
-            &program_header
-        );
-        if (status != ELF32_OK) {
-            return status;
-        }
-
-        if (program_header.p_type != ELF32_PT_LOAD ||
-            program_header.p_memsz == 0U) {
-            continue;
-        }
-
-        status = elf32_validate_user_load_range(
-            &program_header,
-            0,
-            0
-        );
-        if (status != ELF32_OK) {
-            return status;
-        }
-    }
-
-    loaded.cr3 = vmm_create_address_space();
-    if (loaded.cr3 == 0U) {
+    loaded.address_space = vmm_create_address_space();
+    if (loaded.address_space == VMM_SPACE_NONE) {
         return ELF32_ERR_NO_MEMORY;
     }
 
@@ -733,7 +722,7 @@ int elf32_load_image(
         }
 
         status = elf32_map_load_segment_pages(
-            loaded.cr3,
+            loaded.address_space,
             &program_header,
             &loaded.mapped_page_count
         );
@@ -765,7 +754,7 @@ int elf32_load_image(
 
         status = elf32_populate_load_segment(
             node,
-            loaded.cr3,
+            loaded.address_space,
             &program_header
         );
         if (status != ELF32_OK) {
@@ -777,13 +766,13 @@ int elf32_load_image(
     return ELF32_OK;
 
 fail:
-    vmm_destroy_address_space(loaded.cr3);
+    vmm_destroy_address_space(loaded.address_space);
     return status;
 }
 
-/* Auxiliar para escrita direta em um endereço virtual pertencente a outro CR3 */
+/* Auxiliar para escrita direta em um endereço virtual pertencente a outro espaço de endereçamento */
 static int elf32_write_user_virtual(
-    uint32_t cr3,
+    vmm_space_t space,
     uintptr_t virt_addr,
     const void *source,
     uint32_t size
@@ -803,7 +792,7 @@ static int elf32_write_user_virtual(
         uint32_t chunk =
             elf32_min_u32(remaining, page_remaining);
         uintptr_t phys =
-            vmm_translate_address_space(cr3, target);
+            vmm_translate_address_space(space, target);
 
         if (phys == 0U) {
             return ELF32_ERR_STACK_MAP;
@@ -844,7 +833,7 @@ static int elf32_string_size(
 
 /* Empurra um valor inteiro de 32 bits (4 bytes) para a pilha de usuário */
 static int elf32_push_u32(
-    uint32_t cr3,
+    vmm_space_t space,
     uintptr_t stack_bottom,
     uintptr_t *stack_pointer,
     uint32_t value
@@ -858,7 +847,7 @@ static int elf32_push_u32(
     sp = *stack_pointer - 4U;
 
     if (elf32_write_user_virtual(
-            cr3,
+            space,
             sp,
             &value,
             sizeof(value)) != ELF32_OK) {
@@ -871,27 +860,31 @@ static int elf32_push_u32(
 
 /* Aloca e mapeia as páginas dedicadas para a pilha de Ring 3 do processo */
 static int elf32_map_user_stack(
-    uint32_t cr3,
+    vmm_space_t space,
     uintptr_t *stack_top_out
 ) {
-    uintptr_t stack_top = ELF32_USER_STACK_TOP;
-    uintptr_t stack_bottom =
-        stack_top -
-        (ELF32_USER_STACK_PAGES * VMM_PAGE_SIZE);
+    const uintptr_t stack_top = ELF32_USER_STACK_TOP;
+    const uintptr_t stack_bottom = ELF32_USER_STACK_BOTTOM;
+    const uintptr_t guard = ELF32_USER_STACK_GUARD;
 
-    if (stack_bottom < VMM_USER_MIN_ADDR ||
-        stack_top > VMM_USER_MAX_ADDR) {
+    if (!vmm_space_is_private(space)) {
         return ELF32_ERR_STACK_MAP;
+    }
+
+    /* Preflight the entire reserved interval, including the unmapped guard.
+     * A collision at the last page must not leave earlier stack pages mapped. */
+    for (uintptr_t addr = guard; addr < stack_top; addr += VMM_PAGE_SIZE) {
+        uint32_t flags = 0U;
+        if (vmm_get_page_flags_address_space(space, addr, &flags) == 0 ||
+            vmm_translate_address_space(space, addr) != 0U) {
+            return ELF32_ERR_STACK_CONFLICT;
+        }
     }
 
     for (uintptr_t addr = stack_bottom;
          addr < stack_top;
          addr += VMM_PAGE_SIZE) {
         uint32_t frame;
-
-        if (vmm_translate_address_space(cr3, addr) != 0U) {
-            return ELF32_ERR_STACK_CONFLICT;
-        }
 
         frame = pmm_alloc_frame();
         if (frame == 0U) {
@@ -903,16 +896,16 @@ static int elf32_map_user_stack(
             return ELF32_ERR_SEGMENT_ZERO;
         }
 
-        if (vmm_map_user_page(
-                cr3,
-                addr,
-                frame,
-                VMM_PAGE_RW) != 0) {
+        int mapped = vmm_map_user_page(space, addr, frame, VMM_PAGE_RW);
+        if (mapped != 0) {
             pmm_free_frame(frame);
-            return ELF32_ERR_STACK_MAP;
+            return mapped == -1 ? ELF32_ERR_NO_MEMORY : ELF32_ERR_STACK_MAP;
         }
     }
 
+    uint32_t guard_flags = 0U;
+    KASSERT(vmm_get_page_flags_address_space(space, guard, &guard_flags) != 0);
+    KASSERT(vmm_translate_address_space(space, guard) == 0U);
     if (stack_top_out != 0) {
         *stack_top_out = stack_top;
     }
@@ -934,7 +927,7 @@ static int elf32_map_user_stack(
  * Low Memory (ESP)
  */
 static int elf32_build_initial_stack(
-    uint32_t cr3,
+    vmm_space_t space,
     const char *const argv[],
     uint32_t argc,
     const char *const envp[],
@@ -956,14 +949,12 @@ static int elf32_build_initial_stack(
         return ELF32_ERR_STACK_ARGS;
     }
 
-    status = elf32_map_user_stack(cr3, &stack_top);
+    status = elf32_map_user_stack(space, &stack_top);
     if (status != ELF32_OK) {
         return status;
     }
 
-    stack_bottom =
-        stack_top -
-        (ELF32_USER_STACK_PAGES * VMM_PAGE_SIZE);
+    stack_bottom = ELF32_USER_STACK_BOTTOM;
     sp = stack_top;
 
     /* Escreve os bytes das strings de variáveis de ambiente */
@@ -983,7 +974,7 @@ static int elf32_build_initial_stack(
         sp -= string_size;
 
         status = elf32_write_user_virtual(
-            cr3,
+            space,
             sp,
             envp[index],
             string_size
@@ -1012,7 +1003,7 @@ static int elf32_build_initial_stack(
         sp -= string_size;
 
         status = elf32_write_user_virtual(
-            cr3,
+            space,
             sp,
             argv[index],
             string_size
@@ -1028,14 +1019,14 @@ static int elf32_build_initial_stack(
     sp &= ~(uintptr_t)0x3U;
 
     /* Empurra o arranjo de ponteiros de envp, argv e argc */
-    status = elf32_push_u32(cr3, stack_bottom, &sp, 0U);
+    status = elf32_push_u32(space, stack_bottom, &sp, 0U);
     if (status != ELF32_OK) {
         return status;
     }
 
     for (uint32_t i = envc; i > 0U; --i) {
         status = elf32_push_u32(
-            cr3,
+            space,
             stack_bottom,
             &sp,
             envp_addrs[i - 1U]
@@ -1045,14 +1036,14 @@ static int elf32_build_initial_stack(
         }
     }
 
-    status = elf32_push_u32(cr3, stack_bottom, &sp, 0U);
+    status = elf32_push_u32(space, stack_bottom, &sp, 0U);
     if (status != ELF32_OK) {
         return status;
     }
 
     for (uint32_t i = argc; i > 0U; --i) {
         status = elf32_push_u32(
-            cr3,
+            space,
             stack_bottom,
             &sp,
             argv_addrs[i - 1U]
@@ -1063,7 +1054,7 @@ static int elf32_build_initial_stack(
     }
 
     status = elf32_push_u32(
-        cr3,
+        space,
         stack_bottom,
         &sp,
         argc
@@ -1099,7 +1090,7 @@ int elf32_spawn(
     argv[0] = node->name;
 
     status = elf32_build_initial_stack(
-        loaded.cr3,
+        loaded.address_space,
         argv,
         1U,
         0,
@@ -1115,7 +1106,7 @@ int elf32_spawn(
         node->name,
         (uintptr_t)loaded.entry,
         user_stack_pointer,
-        loaded.cr3
+        loaded.address_space
     );
 
     if (pid < 0) {
@@ -1123,8 +1114,8 @@ int elf32_spawn(
         return ELF32_ERR_TASK_CREATE;
     }
 
-    /* A posse do CR3 foi transferida com sucesso para o processo recém-criado */
-    loaded.cr3 = 0U;
+    /* A posse do espaço de endereçamento foi transferida com sucesso para o processo recém-criado */
+    loaded.address_space = VMM_SPACE_NONE;
     *pid_out = (uint32_t)pid;
     return ELF32_OK;
 }
@@ -1152,7 +1143,7 @@ int elf32_exec_current(
     }
 
     status = elf32_build_initial_stack(
-        loaded.cr3,
+        loaded.address_space,
         argv,
         argc,
         envp,
@@ -1168,14 +1159,14 @@ int elf32_exec_current(
             node->name,
             (uintptr_t)loaded.entry,
             user_stack_pointer,
-            loaded.cr3,
+            loaded.address_space,
             regs) != 0) {
         elf32_unload_image(&loaded);
         return ELF32_ERR_EXEC_REPLACE;
     }
 
-    /* A posse do novo CR3 foi assumida com sucesso pelo escalonador */
-    loaded.cr3 = 0U;
+    /* A posse do novo espaço de endereçamento foi assumida com sucesso pelo escalonador */
+    loaded.address_space = VMM_SPACE_NONE;
     return ELF32_OK;
 }
 
@@ -1185,11 +1176,11 @@ void elf32_unload_image(elf32_loaded_image_t *loaded) {
         return;
     }
 
-    if (loaded->cr3 != 0U) {
-        vmm_destroy_address_space(loaded->cr3);
+    if (loaded->address_space != VMM_SPACE_NONE) {
+        vmm_destroy_address_space(loaded->address_space);
     }
 
-    loaded->cr3 = 0U;
+    loaded->address_space = VMM_SPACE_NONE;
     loaded->entry = 0U;
     loaded->lowest_vaddr = 0U;
     loaded->highest_vaddr = 0U;
@@ -1269,7 +1260,7 @@ const char *elf32_status_string(int status) {
         case ELF32_ERR_PAGE_FLAGS:
             return "failed to inspect or update ELF page flags";
         case ELF32_ERR_STACK_CONFLICT:
-            return "userspace stack conflicts with existing mapping";
+            return "load or mapping conflicts with reserved stack/guard";
         case ELF32_ERR_STACK_MAP:
             return "failed to map userspace stack";
         case ELF32_ERR_TASK_CREATE:
@@ -1281,4 +1272,291 @@ const char *elf32_status_string(int status) {
         default:
             return "unknown ELF error";
     }
+}
+
+/*
+ * Idle-only diagnostic for the small, RAM-backed /bin/hello fixture.
+ * First measure the actual image and initial stack allocation costs. Then
+ * sweep real PMM budgets from zero through the entire spawn preparation.
+ * Heap pressure at the last budget ensures scheduler creation fails too.
+ * Every failed public operation must preserve its output and all ownership.
+ */
+#define ELF32_OOM_TEST_MAX_FRAMES 128U
+
+int elf32_test_oom(fs_node_t *node)
+{
+    const uintptr_t irq = irq_guard_enter();
+    if (node == 0 || !vmm_is_enabled() || !vmm_temp_window_is_ready() ||
+        vmm_current_space() != vmm_kernel_space() ||
+        vmm_address_space_count() != 0U ||
+        sched_task_count() != 1U || sched_current_pid() != 0U) {
+        irq_guard_leave(irq);
+        return -1;
+    }
+
+    const uint32_t initial = pmm_free_frame_count();
+    const uint32_t heap_used = kmalloc_bytes_used();
+    const uint32_t heap_mapped = kmalloc_bytes_mapped();
+    uint32_t reserve[ELF32_OOM_TEST_MAX_FRAMES];
+    uint32_t reserved = 0U, granted = 0U, held = 0U;
+    void *held_heap = 0;
+    elf32_loaded_image_t image = {0};
+    const char *argv[1] = {node->name};
+    uintptr_t sp = 0U;
+    int status = -1;
+
+    int result = elf32_load_image(node, &image);
+    if (result != ELF32_OK) goto cleanup;
+    KASSERT(pmm_free_frame_count() < initial);
+    const uint32_t image_cost = initial - pmm_free_frame_count();
+    result = elf32_build_initial_stack(image.address_space, argv, 1U, 0, 0U, &sp);
+    if (result != ELF32_OK) goto cleanup;
+    KASSERT(sp != 0U && pmm_free_frame_count() < initial - image_cost);
+    const uint32_t spawn_cost = initial - pmm_free_frame_count();
+    elf32_unload_image(&image);
+    KASSERT(pmm_free_frame_count() == initial);
+    KASSERT(vmm_address_space_count() == 0U);
+    if (spawn_cost > ELF32_OOM_TEST_MAX_FRAMES) goto cleanup;
+
+    /* All granted frames must be usable as either data or page tables. */
+    while (reserved < spawn_cost) {
+        uint32_t frame = pmm_alloc_table_frame();
+        if (frame == 0U) goto cleanup;
+        reserve[reserved++] = frame;
+    }
+    held = mm_test_hold_free_frames();
+    held_heap = mm_test_hold_free_heap();
+    const uint32_t pressured_heap = kmalloc_bytes_used();
+    KASSERT(kmalloc_bytes_mapped() == heap_mapped);
+
+    for (uint32_t budget = 0U; budget <= spawn_cost; ++budget) {
+        if (budget != 0U) {
+            pmm_free_table_frame(reserve[granted++]);
+        }
+        KASSERT(pmm_free_frame_count() == budget);
+
+        if (budget <= image_cost) {
+            result = elf32_load_image(node, &image);
+            if (budget == image_cost) {
+                KASSERT(result == ELF32_OK);
+                KASSERT(image.address_space != VMM_SPACE_NONE);
+                KASSERT(pmm_free_frame_count() == 0U);
+                elf32_unload_image(&image);
+            } else {
+                KASSERT(result == ELF32_ERR_NO_MEMORY);
+                KASSERT(image.address_space == VMM_SPACE_NONE && image.entry == 0U &&
+                    image.mapped_page_count == 0U && image.load_segment_count == 0U);
+            }
+            KASSERT(vmm_address_space_count() == 0U);
+            KASSERT(pmm_free_frame_count() == budget);
+        }
+
+        uint32_t pid = 0xFFFFFFFFU;
+        result = elf32_spawn(node, &pid);
+        if (budget == spawn_cost) {
+            /* Image + stack consumed every frame, and no free heap block
+             * remains: the scheduler must not publish a partial task. */
+            KASSERT(result == ELF32_ERR_TASK_CREATE);
+        } else {
+            KASSERT(result == ELF32_ERR_NO_MEMORY);
+        }
+        KASSERT(pid == 0xFFFFFFFFU);
+        KASSERT(pmm_free_frame_count() == budget);
+        KASSERT(vmm_address_space_count() == 0U);
+        KASSERT(sched_task_count() == 1U);
+        KASSERT(kmalloc_bytes_used() == pressured_heap);
+        KASSERT(kmalloc_bytes_mapped() == heap_mapped);
+        KASSERT(kheap_check());
+    }
+    /* The measured budget covers the image and user stack, but no frame
+     * for the kernel stack. Release heap pressure to reach that exact
+     * scheduler stage rather than failing the TCB allocation first. */
+    mm_test_release_held_heap(held_heap);
+    held_heap = 0;
+    result = elf32_load_image(node, &image);
+    if (result != ELF32_OK) goto cleanup;
+    result = elf32_build_initial_stack(image.address_space, argv, 1U, 0, 0U, &sp);
+    if (result != ELF32_OK) goto cleanup;
+    KASSERT(pmm_free_frame_count() == 0U);
+    void *tcb_probe = kmalloc(sizeof(task_t));
+    /* A truly cold heap may have no mapped TCB-sized block. The original
+     * all-budgets test is still valid; kstacktest always covers PMM OOM. */
+    if (tcb_probe != 0) {
+        kfree(tcb_probe);
+        result = sched_create_user_task_in_address_space(node->name, image.entry,
+            sp, image.address_space);
+        KASSERT(result == -3);
+        KASSERT(sched_task_count() == 1U && pmm_free_frame_count() == 0U);
+        KASSERT(kmalloc_bytes_used() == heap_used);
+    }
+    elf32_unload_image(&image);
+    KASSERT(pmm_free_frame_count() == spawn_cost);
+    status = 0;
+
+cleanup:
+    elf32_unload_image(&image);
+    mm_test_release_held_heap(held_heap);
+    if (held != 0U) mm_test_release_held_frames(held);
+    while (granted < reserved) pmm_free_table_frame(reserve[granted++]);
+    KASSERT(vmm_address_space_count() == 0U);
+    KASSERT(vmm_current_space() == vmm_kernel_space());
+    KASSERT(sched_task_count() == 1U);
+    KASSERT(pmm_free_frame_count() == initial);
+    KASSERT(kmalloc_bytes_used() == heap_used);
+    KASSERT(kmalloc_bytes_mapped() == heap_mapped);
+    KASSERT(kheap_check());
+    irq_guard_leave(irq);
+    return status;
+}
+
+/* Minimal RAM-backed ELF; no edits to actual files or processes. */
+typedef struct {
+    elf32_ehdr_t header;
+    elf32_phdr_t load;
+} elf32_guard_fixture_t;
+
+_Static_assert(sizeof(elf32_guard_fixture_t) == 84U,
+    "Guard fixture must have a contiguous ELF header and program header");
+
+static uint32_t elf32_guard_fixture_read(fs_node_t *node, uint32_t offset,
+                                        uint32_t size, uint8_t *buffer)
+{
+    if (offset > node->size || size > node->size - offset) return 0U;
+    const uint8_t *bytes = (const uint8_t *)node->device;
+    for (uint32_t i = 0U; i < size; ++i) buffer[i] = bytes[offset + i];
+    return size;
+}
+
+int elf32_test_stack_guard(fs_node_t *node)
+{
+    const uintptr_t irq = irq_guard_enter();
+    if (node == 0 || !vmm_is_enabled() || !vmm_temp_window_is_ready() ||
+        vmm_current_space() != vmm_kernel_space() ||
+        vmm_address_space_count() != 0U ||
+        sched_task_count() != 1U || sched_current_pid() != 0U) {
+        irq_guard_leave(irq);
+        return -1;
+    }
+
+    const uint32_t initial = pmm_free_frame_count();
+    elf32_loaded_image_t image = {0};
+    uint32_t held = 0U;
+    int status = -1;
+
+    elf32_guard_fixture_t fixture = {0};
+    fixture.header.e_ident[ELF32_EI_MAG0] = ELF32_MAG0;
+    fixture.header.e_ident[ELF32_EI_MAG1] = ELF32_MAG1;
+    fixture.header.e_ident[ELF32_EI_MAG2] = ELF32_MAG2;
+    fixture.header.e_ident[ELF32_EI_MAG3] = ELF32_MAG3;
+    fixture.header.e_ident[ELF32_EI_CLASS] = ELF32_CLASS_32;
+    fixture.header.e_ident[ELF32_EI_DATA] = ELF32_DATA_LSB;
+    fixture.header.e_ident[ELF32_EI_VERSION] = ELF32_VERSION_CURRENT;
+    fixture.header.e_type = ELF32_ET_EXEC;
+    fixture.header.e_machine = ELF32_EM_386;
+    fixture.header.e_version = ELF32_VERSION_CURRENT;
+    fixture.header.e_ehsize = sizeof(elf32_ehdr_t);
+    fixture.header.e_phoff = sizeof(elf32_ehdr_t);
+    fixture.header.e_phentsize = sizeof(elf32_phdr_t);
+    fixture.header.e_phnum = 1U;
+    fixture.load.p_type = ELF32_PT_LOAD;
+    fixture.load.p_flags = ELF32_PF_R | ELF32_PF_X;
+    fixture.load.p_align = 1U;
+    fs_node_t synthetic = {0};
+    synthetic.flags = FS_FILE;
+    synthetic.size = sizeof(fixture);
+    synthetic.device = &fixture;
+    synthetic.read = elf32_guard_fixture_read;
+
+    /* Test byte-exact and rounded page boundaries in the public loader. */
+    const struct {
+        uint32_t va;
+        uint32_t size;
+    } conflicts[] = {
+        { ELF32_USER_STACK_GUARD - 1U, 2U },
+        { ELF32_USER_STACK_GUARD, 1U },
+        { ELF32_USER_STACK_GUARD + VMM_PAGE_SIZE - 1U, 1U },
+        { ELF32_USER_STACK_BOTTOM, 1U },
+        { ELF32_USER_STACK_TOP - 1U, 1U }
+    };
+
+    for (uint32_t i = 0U; i < sizeof(conflicts) / sizeof(conflicts[0]); ++i) {
+        fixture.header.e_entry = conflicts[i].va;
+        fixture.load.p_vaddr = conflicts[i].va;
+        fixture.load.p_memsz = conflicts[i].size;
+        int result = elf32_load_image(&synthetic, &image);
+        KASSERT(result == ELF32_ERR_STACK_CONFLICT);
+        KASSERT(image.address_space == VMM_SPACE_NONE && image.entry == 0U);
+        uint32_t pid = 0xFFFFFFFFU;
+        result = elf32_spawn(&synthetic, &pid);
+        KASSERT(result == ELF32_ERR_STACK_CONFLICT && pid == 0xFFFFFFFFU);
+        KASSERT(pmm_free_frame_count() == initial && vmm_address_space_count() == 0U);
+        KASSERT(sched_task_count() == 1U);
+    }
+
+    /* Adjacent segment ending exactly at the guard is legal. */
+    fixture.header.e_entry = ELF32_USER_STACK_GUARD - 1U;
+    fixture.load.p_vaddr = fixture.header.e_entry;
+    fixture.load.p_memsz = 1U;
+    int result = elf32_load_image(&synthetic, &image);
+    if (result != ELF32_OK) goto cleanup;
+    KASSERT(image.highest_vaddr == ELF32_USER_STACK_GUARD);
+    uintptr_t top = 0U;
+    result = elf32_map_user_stack(image.address_space, &top);
+    if (result != ELF32_OK) goto cleanup;
+    KASSERT(top == ELF32_USER_STACK_TOP);
+    uint32_t flags = 0U;
+    KASSERT(vmm_get_page_flags_address_space(image.address_space,
+            ELF32_USER_STACK_GUARD, &flags) != 0);
+    for (uintptr_t va = ELF32_USER_STACK_BOTTOM; va < top; va += VMM_PAGE_SIZE) {
+        uintptr_t phys = vmm_translate_address_space(image.address_space, va);
+        KASSERT(phys != 0U && pmm_is_user_frame((uint32_t)phys));
+        result = vmm_get_page_flags_address_space(image.address_space, va, &flags);
+        KASSERT(result == 0 && flags == (VMM_PAGE_PRESENT | VMM_PAGE_USER | VMM_PAGE_RW));
+    }
+    elf32_unload_image(&image);
+    KASSERT(pmm_free_frame_count() == initial);
+
+    /* Independently inject a mapping at the guard or the last stack page
+     * into an otherwise valid image. Preflight must reject before allocation. */
+    const uintptr_t occupied[] = { ELF32_USER_STACK_GUARD,
+                                   ELF32_USER_STACK_TOP - VMM_PAGE_SIZE };
+    for (uint32_t i = 0U; i < sizeof(occupied) / sizeof(occupied[0]); ++i) {
+        result = elf32_load_image(node, &image);
+        if (result != ELF32_OK) goto cleanup;
+        held = pmm_alloc_frame();
+        if (held == 0U) goto cleanup;
+        result = vmm_map_user_page(image.address_space, occupied[i], held, VMM_PAGE_RW);
+        if (result != 0) goto cleanup;
+        held = 0U; /* Private address space owns this frame. */
+        uint32_t before = pmm_free_frame_count();
+        top = 1U;
+        result = elf32_map_user_stack(image.address_space, &top);
+        KASSERT(result == ELF32_ERR_STACK_CONFLICT && top == 1U);
+        KASSERT(pmm_free_frame_count() == before);
+        KASSERT(vmm_translate_address_space(image.address_space,
+                ELF32_USER_STACK_BOTTOM) == 0U);
+        elf32_unload_image(&image);
+        KASSERT(pmm_free_frame_count() == initial);
+    }
+
+    /* Validate actual startup stack construction for the shipped fixture. */
+    result = elf32_load_image(node, &image);
+    if (result != ELF32_OK) goto cleanup;
+    const char *argv[] = {"hello", "guard-test"};
+    uintptr_t sp = 0U;
+    result = elf32_build_initial_stack(image.address_space, argv, 2U, 0, 0U, &sp);
+    if (result != ELF32_OK) goto cleanup;
+    KASSERT(sp >= ELF32_USER_STACK_BOTTOM && sp < ELF32_USER_STACK_TOP);
+    KASSERT(vmm_translate_address_space(image.address_space,
+            ELF32_USER_STACK_GUARD) == 0U);
+    status = 0;
+
+cleanup:
+    if (held != 0U) pmm_free_frame(held);
+    elf32_unload_image(&image);
+    KASSERT(pmm_free_frame_count() == initial);
+    KASSERT(vmm_address_space_count() == 0U);
+    KASSERT(sched_task_count() == 1U && vmm_current_space() == vmm_kernel_space());
+    irq_guard_leave(irq);
+    return status;
 }

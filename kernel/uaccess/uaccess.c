@@ -2,8 +2,8 @@
 #include <kernel/vmm.h>
 #include <stdint.h>
 
-/* Tamanho de página padrão x86 (4KB) e máscaras para alinhamento e limites de 32 bits */
-#define UACCESS_PAGE_SIZE 0x1000U
+/* Page geometry and pointer bounds supplied by the selected target. */
+#define UACCESS_PAGE_SIZE VMM_PAGE_SIZE
 #define UACCESS_PAGE_MASK (~(uintptr_t)(UACCESS_PAGE_SIZE - 1U))
 #define UACCESS_PTR_MAX   (~(uintptr_t)0)
 
