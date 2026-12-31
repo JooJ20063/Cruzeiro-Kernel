@@ -1,11 +1,12 @@
-# RV64 supervisor boot and memory discovery on QEMU virt
+# RV64 supervisor boot and physical memory on QEMU virt
 
 The goal is one reproducible path from OpenSBI to freestanding C, a
-physical memory map, a synchronous exception and a clean shutdown. This is not a full port.
+physical memory map, a frame allocator, a synchronous exception and a clean
+shutdown. This is not a full port.
 
 ## Build and run
 
-Use the [prerequisites and commands in the README](../README.md#risc-v-boot-and-memory-rv0rv1).
+Use the [prerequisites and commands in the README](../README.md#risc-v-boot-and-memory-rv0rv1rv2).
 The compiler prefix defaults to `CROSS_COMPILE=riscv64-unknown-elf-` and
 the emulator to `QEMU_RISCV64=qemu-system-riscv64`. If QEMU cannot find
 its firmware, set `RISCV_BIOS` to an RV64 OpenSBI generic `fw_dynamic.bin`.
@@ -37,8 +38,8 @@ objects, dependencies and the automated test's `boot.log`.
    The probe uses caller-saved registers only and is not a general trap
    handler. Unexpected traps park the hart and fail the test by timeout.
 5. After returning to C, the payload reports the RV0 marker, the physical
-   map and `RV1: RAM RESERVED USABLE OK`, then requests shutdown via SBI
-   SRST. A failure prints `RV0: FAIL` or `RV1: FAIL` with the failed stage.
+   map and `RV1: RAM RESERVED USABLE OK`. It exercises RV2 before requesting
+   shutdown via SBI SRST. A failure prints the stage and a reason.
 
 ## RV1: physical memory map, not an allocator
 
@@ -64,23 +65,59 @@ byte ranges, then round each remaining interval inward to 4 KiB pages.
 Only USABLE counts toward the reported page total. RESERVED can extend
 outside RAM. No frames are allocated or written by discovery.
 
-### Validation
+## RV2: single-frame physical allocator
+
+`arch/riscv64/mm/pmm.c` takes the validated RV1 map. The descriptors live
+in kernel BSS. A packed bitmap covers the logical concatenation of usable
+pages, not the physical address space between banks. Reserve one 4 KiB
+bitmap page per 32,768 RV1 pages (round up) at the start of the first
+usable range that fits. This deliberately sizes the bitmap before removing
+its own frames. The original map stays immutable:
+
+    PMM total = RV1 usable pages - bitmap pages
+
+Initialization fails if the ranges are malformed, overlap reservations,
+do not fit in RAM, cannot hold the bitmap or leave no allocatable frame.
+Physical RAM reported by OpenSBI must be accessible in S-mode. Only the
+boot adapter casts the bitmap address to a pointer; the host test uses
+local storage instead. These assumptions do not define a future Sv39 map.
+
+- Call `rv_pmm_init` on zero-initialized state; never reset a live pool.
+- `rv_pmm_alloc` returns one physical address or zero on exhaustion. Frames
+  are **not cleared**. A future userspace mapper must clear them before use.
+- `rv_pmm_free` returns zero on success, -1 for unaligned, non-pool or
+  already-free pages. It does not track process ownership or references.
+- Use on one hart with interrupts masked. No locks or heap are required.
+
+The diagnostic payload performs two complete cycles **on every boot**.
+It probes both ends of boundary frames, reports contiguous runs of actual
+allocations as `ALLOC1` and `ALLOC2`, tests OOM and invalid frees, retries
+with exactly one frame available, and returns the entire pool. Both
+`RV2: restored=` counts must equal `RV2: free=`. The final marker is
+`RV2: ALLOC RW OOM INVALID REUSE RELEASE OK`. Full-pool tests belong to
+this diagnostic stage, not the normal path of a future multitasking kernel.
+
+## Validation
 
 - `make ARCH=riscv64 test-riscv64-host`: synthetic trees, mixed cell
   widths, discontiguous and overlapping banks, addresses above 4 GiB,
   unaligned carveouts, bad headers, truncation, depth and range limits.
+  For the PMM, compare against known fixture addresses over two cycles,
+  including holes, the last frame of a bank and a multi-page bitmap that
+  must skip a small first bank.
 - `make ARCH=riscv64 test-riscv64-sanitize`: same tests under ASan/UBSan.
 - `make -j4 ARCH=riscv64 test`: host suite and serial boots with 64, 128,
   256 and 512 MiB. Each guest must exit successfully within 30 seconds.
   Python independently checks the page set against the requested RAM,
-  printed reservations and boot addresses. See `build/riscv64/boot.log`
+  printed reservations and boot addresses, computes the bitmap reservation
+  and compares each allocation set (including uniqueness) with the remaining
+  frames. Counts vary with the linked payload and DTB. See `build/riscv64/boot.log`
   (128 MiB) and `boot-<MiB>.log` for other sizes.
 
 ## Next boundary
 
-RV2 can allocate from the usable intervals. Do not index the x86 PMM
-with an absolute 0x80000000 RAM base. Permanent traps, the timer, Sv39
-and userspace remain separate work.
+Permanent traps, the timer, Sv39 and userspace remain separate work.
+Do not infer direct-map permissions from PMM eligibility.
 
 References: [Devicetree specification](https://devicetree-specification.readthedocs.io/en/latest/),
 [QEMU virt](https://www.qemu.org/docs/master/system/riscv/virt.html),

@@ -3,6 +3,7 @@
 #include <libk/memory.h>
 #include <stdint.h>
 #include "memory.h"
+#include "../mm/pmm.h"
 
 #define UART0 ((volatile uint8_t *)0x10000000UL)
 #define UART_LSR 5
@@ -78,6 +79,100 @@ static void discover_memory(uintptr_t dtb) {
     }
 }
 
+static struct rv_pmm pmm;
+
+/* QEMU virt enters with translation off. This is not an Sv39 direct map. */
+static uint8_t *map_bitmap(uint64_t pa, size_t bytes) {
+    (void)bytes;
+    return (uint8_t *)(uintptr_t)pa;
+}
+
+static _Noreturn void pmm_fail(const char *reason) {
+    print("RV2: FAIL ");
+    print(reason);
+    print("\n");
+    shutdown(1);
+}
+
+static void report_run(const char *label, struct rv_range r) {
+    print(label);
+    hex(r.start);
+    print("..");
+    hex(r.end);
+    print("\n");
+}
+
+/* Only touch allocated boundary frames, including the bank after the DTB.
+ * Avoid forcing the host to back every guest page just for a boot test. */
+static void probe_frame(uint64_t pa, uint64_t pattern) {
+    if (!pa || (pa & (RV_PAGE_SIZE - 1)) ||
+        (pa >= pmm.metadata.start && pa < pmm.metadata.end)) pmm_fail("address");
+    for (unsigned i = 0; i < boot_map.usable.count; ++i) {
+        struct rv_range r = boot_map.usable.items[i];
+        if (pa < r.start || pa >= r.end) continue;
+        if (pa == r.start || pa == pmm.metadata.end || pa + RV_PAGE_SIZE == r.end) {
+            volatile uint64_t *words = (volatile uint64_t *)(uintptr_t)pa;
+            size_t last = RV_PAGE_SIZE / sizeof(*words) - 1;
+            words[0] = pa ^ pattern;
+            words[last] = ~(pa ^ pattern);
+            if (words[0] != (pa ^ pattern) || words[last] != ~(pa ^ pattern))
+                pmm_fail("readback");
+        }
+        return;
+    }
+    pmm_fail("outside USABLE");
+}
+
+/* Emit actual allocations as compact runs. The host compares the complete
+ * set of addresses, not just the final counter or the allocator's own map. */
+static void exercise_pmm(const char *label, uint64_t pattern) {
+    const uint64_t initial = pmm.total;
+    struct rv_range run = {0};
+    for (uint64_t n = 0; n < initial; ++n) {
+        uint64_t pa = rv_pmm_alloc(&pmm);
+        if (!pa || pmm.free != initial - n - 1) pmm_fail("allocation");
+        probe_frame(pa, pattern);
+        if (pa != run.end) {
+            if (run.end) report_run(label, run);
+            run.start = pa;
+        }
+        run.end = pa + RV_PAGE_SIZE;
+    }
+    report_run(label, run);
+    if (rv_pmm_alloc(&pmm) || pmm.free) pmm_fail("exhaustion");
+    if (!rv_pmm_free(&pmm, pmm.metadata.start) || !rv_pmm_free(&pmm, RV_RAM_BASE) ||
+        !rv_pmm_free(&pmm, run.start + 1) || pmm.free) pmm_fail("invalid free");
+
+    /* Only one free page: the retry must return precisely that page. */
+    if (rv_pmm_free(&pmm, run.start) || !rv_pmm_free(&pmm, run.start) ||
+        pmm.free != 1 || rv_pmm_alloc(&pmm) != run.start || pmm.free)
+        pmm_fail("reuse");
+
+    for (unsigned i = 0; i < boot_map.usable.count; ++i) {
+        struct rv_range r = boot_map.usable.items[i];
+        for (uint64_t pa = r.start; pa < r.end; pa += RV_PAGE_SIZE) {
+            if (pa >= pmm.metadata.start && pa < pmm.metadata.end) continue;
+            if (rv_pmm_free(&pmm, pa)) pmm_fail("release");
+        }
+    }
+    if (pmm.free != initial) pmm_fail("accounting");
+    print("RV2: restored=");
+    hex(pmm.free);
+    print("\n");
+}
+
+static void test_pmm(void) {
+    const char *err = rv_pmm_init(&pmm, &boot_map, map_bitmap);
+    if (err) pmm_fail(err);
+    report_run("BITMAP   ", pmm.metadata);
+    print("RV2: free=");
+    hex(pmm.free);
+    print("\n");
+    exercise_pmm("ALLOC1   ", 0x55AA55AA55AA55AAULL);
+    exercise_pmm("ALLOC2   ", 0xAA55AA55AA55AA55ULL);
+    print("RV2: ALLOC RW OOM INVALID REUSE RELEASE OK\n");
+}
+
 _Noreturn void rv_boot(uintptr_t hart, uintptr_t dtb, uintptr_t initial_sp) {
     print("\n[INF] " CZK_NAME " " CZK_VERSION " (" CZK_SHORT_NAME "_" CZK_ARCH ")\n");
     print("[INF] hart=");
@@ -107,5 +202,6 @@ _Noreturn void rv_boot(uintptr_t hart, uintptr_t dtb, uintptr_t initial_sp) {
     print("RV1: pages=");
     hex(boot_map.usable_pages);
     print("\nRV1: RAM RESERVED USABLE OK\n");
+    test_pmm();
     shutdown(0);
 }

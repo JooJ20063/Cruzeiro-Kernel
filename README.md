@@ -7,10 +7,10 @@ The project is written mainly in **C and Assembly**.
 ## Architectures
 
 - **CZK_x86** — 32-bit x86 kernel and current supported development target.
-- **CZK_riscv64** — experimental [QEMU virt boot](#risc-v-boot-and-memory-rv0rv1).
+- **CZK_riscv64** — experimental [QEMU virt boot](#risc-v-boot-and-memory-rv0rv1rv2).
 - **CZK_x86-64** — experimental source tree, currently frozen while the process model, ABI and userspace architecture are stabilized on x86.
 
-## RISC-V boot and memory (RV0/RV1)
+## RISC-V boot and memory (RV0/RV1/RV2)
 
 The experimental **CZK_riscv64** target boots a freestanding ELF in
 supervisor mode on QEMU `virt`. The default target remains x86.
@@ -27,7 +27,8 @@ make ARCH=riscv64 test
 ```
 
 The run checks the initial handoff and trap return (RV0), reports RAM,
-reservations and usable pages (RV1), then powers off via SBI. No ISO or
+reservations and usable pages (RV1), then exhausts and restores the RV64
+physical frame allocator twice (RV2) before powering off via SBI. No ISO or
 GRUB is required. Use `make ARCH=riscv64 RV_RAM=256M run-serial` to vary
 the default of 128 MiB. The [RV64 tests](docs/RISCV64.md) cover synthetic
 device trees and four RAM sizes in QEMU.
