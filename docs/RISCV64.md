@@ -1,11 +1,11 @@
-# RV0: RV64 supervisor boot on QEMU virt
+# RV64 supervisor boot and memory discovery on QEMU virt
 
 The goal is one reproducible path from OpenSBI to freestanding C, a
-synchronous exception and a clean shutdown. This is not a full port.
+physical memory map, a synchronous exception and a clean shutdown. This is not a full port.
 
 ## Build and run
 
-Use the [prerequisites and commands in the README](../README.md#risc-v-first-boot-rv0).
+Use the [prerequisites and commands in the README](../README.md#risc-v-boot-and-memory-rv0rv1).
 The compiler prefix defaults to `CROSS_COMPILE=riscv64-unknown-elf-` and
 the emulator to `QEMU_RISCV64=qemu-system-riscv64`. If QEMU cannot find
 its firmware, set `RISCV_BIOS` to an RV64 OpenSBI generic `fw_dynamic.bin`.
@@ -19,7 +19,7 @@ objects, dependencies and the automated test's `boot.log`.
 
 ## Boot contract
 
-1. One hart (ID 0), 128 MiB of RAM starting at 0x80000000, OpenSBI in
+1. One hart (ID 0), 128 MiB by default, RAM starting at 0x80000000, OpenSBI in
    M-mode, address translation off. The linker reserves a 2 MiB window
    starting at 0x80200000 for the payload, away from the firmware.
    Separate ELF segments describe permissions; there is no page protection yet.
@@ -30,24 +30,59 @@ objects, dependencies and the automated test's `boot.log`.
 3. C prints the handoff over the virt UART at 0x10000000, checks the
    initial stack, BSS and DTB envelope (alignment, address range, magic,
    total size), then exercises libk memset, memcpy, overlapping memmove
-   and memcmp. No device tree nodes are interpreted yet.
+   and memcmp. RV1 parses the DTB before reporting success.
 4. A temporary stvec probe executes ebreak. The handler checks scause=3,
    the exact sepc and supervisor origin (SPP). It resumes at a label
    through sret, so the test works with a compressed breakpoint too.
    The probe uses caller-saved registers only and is not a general trap
    handler. Unexpected traps park the hart and fail the test by timeout.
-5. Only after returning to C does the payload print the success marker
-   and request shutdown via SBI SRST. A failed boot check prints
-   `RV0: FAIL <stage>` instead. The automated test requires both the
-   marker and a successful emulator exit; a timeout is never a pass.
+5. After returning to C, the payload reports the RV0 marker, the physical
+   map and `RV1: RAM RESERVED USABLE OK`, then requests shutdown via SBI
+   SRST. A failure prints `RV0: FAIL` or `RV1: FAIL` with the failed stage.
+
+## RV1: physical memory map, not an allocator
+
+Firmware must supply a readable, 8-byte-aligned DTB above the kernel,
+below 4 GiB and entirely inside one 2 MiB placement window on virt. The
+physical pointer itself is trusted: without a permanent fault handler
+we cannot safely probe arbitrary addresses. RAM size comes from the tree,
+not the placement window or a compile-time 128 MiB assumption.
+
+The allocation-free parser accepts FDT v17, big-endian cells, one or two
+cells per root address and size, multiple memory banks and multiple
+`reg` tuples. It skips disabled nodes. It combines the header reservation
+map with static /reserved-memory children (root cell widths, empty ranges),
+including reusable areas. This target has no initrd. Dynamic reservations,
+translated reserved regions, malformed lengths, overflow, missing RAM
+coverage and capacity exhaustion fail boot rather than returning a partial
+map. Limits: 32 node levels and 32 intervals per set.
+
+Intervals are physical [start, end). RAM and reservations are individually
+sorted and merged. Reserve [0x80000000, 0x80200000) for firmware, the
+payload through __stack_top, and exactly the DTB totalsize. Subtract these
+byte ranges, then round each remaining interval inward to 4 KiB pages.
+Only USABLE counts toward the reported page total. RESERVED can extend
+outside RAM. No frames are allocated or written by discovery.
+
+### Validation
+
+- `make ARCH=riscv64 test-riscv64-host`: synthetic trees, mixed cell
+  widths, discontiguous and overlapping banks, addresses above 4 GiB,
+  unaligned carveouts, bad headers, truncation, depth and range limits.
+- `make ARCH=riscv64 test-riscv64-sanitize`: same tests under ASan/UBSan.
+- `make -j4 ARCH=riscv64 test`: host suite and serial boots with 64, 128,
+  256 and 512 MiB. Each guest must exit successfully within 30 seconds.
+  Python independently checks the page set against the requested RAM,
+  printed reservations and boot addresses. See `build/riscv64/boot.log`
+  (128 MiB) and `boot-<MiB>.log` for other sizes.
 
 ## Next boundary
 
-Before enabling a physical allocator, parse the FDT memory banks and
-reserved regions. Exclude firmware, the ELF including its stack, and
-the DTB. Do not index the x86 PMM with an absolute 0x80000000 RAM base.
-A permanent trap frame, timer, Sv39 and userspace are later milestones.
+RV2 can allocate from the usable intervals. Do not index the x86 PMM
+with an absolute 0x80000000 RAM base. Permanent traps, the timer, Sv39
+and userspace remain separate work.
 
-References: [QEMU virt](https://www.qemu.org/docs/master/system/riscv/virt.html),
+References: [Devicetree specification](https://devicetree-specification.readthedocs.io/en/latest/),
+[QEMU virt](https://www.qemu.org/docs/master/system/riscv/virt.html),
 [RISC-V firmware handoff](https://docs.kernel.org/arch/riscv/boot.html),
 [OpenSBI call IDs](https://github.com/riscv-software-src/opensbi/blob/master/include/sbi/sbi_ecall_interface.h).

@@ -1,4 +1,4 @@
-# RV0: OpenSBI payload for the single-hart QEMU virt machine.
+# RV0/RV1: OpenSBI payload for the single-hart QEMU virt machine.
 CROSS_COMPILE ?= riscv64-unknown-elf-
 QEMU_RISCV64 ?= qemu-system-riscv64
 RISCV_BIOS ?= default
@@ -8,9 +8,10 @@ RV_CC := $(CROSS_COMPILE)gcc
 RV_FLAGS := -march=rv64imac_zicsr -mabi=lp64 -mcmodel=medany -mno-relax \
             -ffreestanding -fno-pie -fno-stack-protector -Iinclude -Ilibk/include
 RV_CFLAGS := -std=c11 -O2 -Wall -Wextra -Werror
-RV_C := arch/riscv64/boot/main.c libk/memory.c
+RV_C := arch/riscv64/boot/main.c arch/riscv64/boot/memory.c libk/memory.c
 RV_OBJS := $(RV_DIR)/arch/riscv64/boot/start.o $(addprefix $(RV_DIR)/,$(RV_C:.c=.o))
-RV_RUN = $(QEMU_RISCV64) -machine virt -accel tcg -m 128M -smp 1 -bios $(RISCV_BIOS) \
+RV_RAM ?= 128M
+rv_qemu = $(QEMU_RISCV64) -machine virt -accel tcg -m $(1) -smp 1 -bios $(RISCV_BIOS) \
          -display none -monitor none -serial stdio -nic none -kernel $(RV_ELF)
 RV_LOG := $(RV_DIR)/boot.log
 
@@ -38,14 +39,39 @@ size: $(RV_ELF)
 	$(Q)$(CROSS_COMPILE)size $<
 
 run run-serial: $(RV_ELF)
-	$(call step,QEMU,virt / OpenSBI) $(RV_RUN)
+	$(call step,QEMU,virt / OpenSBI) $(call rv_qemu,$(RV_RAM))
 
-test: test-riscv64-qemu
+test: test-riscv64-host test-riscv64-qemu
+
+HOSTCC ?= cc
+RV_TEST_SRC := tests/riscv64/memory_test.c arch/riscv64/boot/memory.c
+RV_TEST_FLAGS := -std=c11 -Wall -Wextra -Werror -Iarch/riscv64/boot
+RV_HOST := $(RV_DIR)/test-memory
+
+.PHONY: test-riscv64-host test-riscv64-sanitize
+$(RV_HOST): $(RV_TEST_SRC) arch/riscv64/boot/memory.h mk/riscv64.mk | build-banner
+	$(Q)mkdir -p $(dir $@)
+	$(call step,HOSTCC,$@) $(HOSTCC) $(RV_TEST_FLAGS) -O2 $(RV_TEST_SRC) -o $@
+
+test-riscv64-host: $(RV_HOST)
+	$(call step,TEST,FDT / host) $<
+
+test-riscv64-sanitize: | build-banner
+	$(Q)mkdir -p $(RV_DIR)
+	$(call step,HOSTCC,FDT sanitizers) $(HOSTCC) $(RV_TEST_FLAGS) -O1 -g \
+		-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+		$(RV_TEST_SRC) -o $(RV_HOST)-sanitize
+	$(call step,TEST,FDT sanitizers) $(RV_HOST)-sanitize
+
 test-riscv64-qemu: $(RV_ELF)
-	$(call step,TEST,RV64 boot) timeout -k 5s 30s $(RV_RUN) >$(RV_LOG) 2>&1 || \
-		{ rc=$$?; cat $(RV_LOG) >&2; exit $$rc; }
-	$(Q)tr -d '\r' <$(RV_LOG) | grep -Fx 'RV0: STACK BSS DTB LIBK TRAP OK' || \
-		{ cat $(RV_LOG) >&2; exit 1; }
+	$(call step,TEST,RV64 boot) set -e; for mib in 64 128 256 512; do \
+		log="$(RV_DIR)/boot-$$mib.log"; \
+		if [ "$$mib" = 128 ]; then log="$(RV_LOG)"; fi; \
+		timeout -k 5s 30s $(call rv_qemu,$${mib}M) >"$$log" 2>&1 || \
+			{ rc=$$?; cat "$$log" >&2; exit $$rc; }; \
+		python3 tests/riscv64/check_map.py "$$log" "$$mib" || \
+			{ cat "$$log" >&2; exit 1; }; \
+	done
 	$(call finish,$<,RV64 QEMU passed)
 
 clean:
