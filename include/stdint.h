@@ -23,19 +23,9 @@ typedef unsigned int    uint32_t;
 typedef signed long long      int64_t;
 typedef unsigned long long    uint64_t;
 
-/* 
- * Tipos inteiros com tamanho suficiente para armazenar ponteiros de memória de forma segura.
- * Selecionados via macros de arquitetura definidas pelo compilador (GCC/Clang):
- * - x86_64 (64 bits): usa inteiros de 64 bits
- * - x86 / IA-32 (32 bits): usa inteiros de 32 bits
- */
-#if defined(__x86_64__) || defined(__x86_64)
-typedef uint64_t    uintptr_t;
-typedef int64_t     intptr_t;
-#else
-typedef uint32_t    uintptr_t;
-typedef int32_t     intptr_t;
-#endif
+/* Use the target ABI, not the architecture of the build host. */
+typedef __UINTPTR_TYPE__ uintptr_t;
+typedef __INTPTR_TYPE__  intptr_t;
 
 #endif
 

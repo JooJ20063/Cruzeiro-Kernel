@@ -89,3 +89,22 @@ jobs:
             echo "Last 50 lines of $log:"
             tail -n 50 "$log" | cat -v | sed 's/^/guest: /'
           done
+
+  riscv64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install RV64 cross compiler and QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-riscv64-unknown-elf binutils-riscv64-unknown-elf qemu-system-misc opensbi
+
+      - name: Boot RV64 on virt with OpenSBI
+        run: |
+          make ARCH=riscv64 check
+          make -j4 ARCH=riscv64 test

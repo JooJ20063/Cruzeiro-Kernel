@@ -12,7 +12,11 @@
 
 #define CZK_NAME "Cruzeiro Kernel"
 #define CZK_SHORT_NAME "CZK"
+#if defined(__riscv) && __riscv_xlen == 64
+#define CZK_ARCH "riscv64"
+#else
 #define CZK_ARCH "x86"
+#endif
 #define CZK_VERSION "0.1.1-dev"
 /* Pin this separately if the userspace release diverges. */
 #define CZK_INITRD_VERSION CZK_VERSION
