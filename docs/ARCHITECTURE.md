@@ -6,6 +6,8 @@ Primary development currently takes place on **CZK_x86**, the 32-bit implementat
 
 The **CZK_x86-64** path exists in an experimental state and does not yet have the same level of maturity as CZK_x86.
 
+The boot sequence and hardware descriptions below refer to CZK_x86 unless stated otherwise. For new ports and drivers, follow the [cross-port review rules](#381-cross-port-review-rules).
+
 ---
 
 ## 1. Overview
@@ -1051,6 +1053,14 @@ Experimental implementation.
 
 The 64-bit path does not yet have feature parity with CZK_x86 and will be developed progressively.
 
+### CZK_riscv64
+
+[RV0–RV2](RISCV64.md) boot on QEMU `virt` with OpenSBI, discover RAM and reservations from the device tree, and exercise a physical frame allocator.
+
+### CZK_aarch64
+
+[A0](AARCH64.md) boots an ELF at EL1 on QEMU `virt`, checks the DTB header, writes to a PL011 console and tests synchronous exception return. This is a board-specific test target, not a claim of support for physical devices.
+
 ---
 
 ## 38. Architectural Philosophy
@@ -1074,6 +1084,50 @@ Existing interfaces will be adopted when they are technically useful and well es
 Differences may also be introduced when there is a clear architectural reason to do so.
 
 The priority is to build a coherent, understandable system that progressively becomes capable of running real software.
+
+### 38.1 Cross-port review rules
+
+Keep files small by giving each one a single responsibility. Use x86 as a reference for how to divide the work, not as a list of files every CPU must implement. For example, a RISC-V port needs a trap entry point, not an x86 IDT.
+
+For each change, ask **what would make this code change?**
+
+| If the change is about… | Put it in… | Examples |
+| --- | --- | --- |
+| The CPU architecture | `arch/<arch>/` | Entry code, exception vectors, context save/restore, page tables and TLB operations |
+| The board or boot environment | Platform setup for the selected target | Device discovery, MMIO base addresses, IRQ routing, clocks and firmware calls |
+| A peripheral | `drivers/<subsystem>/` | Register offsets, access widths, FIFO status and character transmission |
+| The presentation of diagnostics | Console or logging code above the driver | Number formatting, prefixes and shell messages |
+
+Put driver interfaces used outside their implementation in `include/driver/<subsystem>/`.
+For example, `drivers/console/pl011.c`, the board and the host test all include
+`<driver/console/pl011.h>`. Keep private headers beside the driver. Reserve
+`include/kernel/` for kernel interfaces, not peripheral-specific headers.
+
+Keep the kernel version common to all targets. Where a diagnostic shell exists, preserve its prompt, command syntax, help format and error messages. Expose only commands the target supports.
+
+### 38.2 Boot and assembly
+
+- Name the entry source `arch/<arch>/boot/boot.s` by default. The linker selects the entry **symbol** (`_start`), not the source filename.
+- Assemble plain `.s` files directly. Use `.S` only for a concrete preprocessing need, such as sharing generated context offsets with C. Explain that dependency in the change.
+- Keep stack and BSS setup and the handoff to C in the bootstrap. Separate exception entry, dispatch, device access and test probes from it.
+- Distinguish synchronous exceptions from asynchronous IRQs. Install a diagnostic exception path before enabling paging. Keep IRQs masked until their handlers and interrupt sources are ready. Early memory discovery and a polling console do not require a timer IRQ.
+
+### 38.3 Early console and board support
+
+For a test target, start with the smallest console that can report boot failures. Poll the transmitter; do not require a heap, scheduler, IRQ subsystem or full TTY to print a diagnostic.
+
+For example, on the A0 QEMU `virt` target, **the board chooses `0x09000000`; the PL011 driver knows how to send a byte**. The driver lives in `drivers/console/pl011.c`, alongside `serial_16550.c` and `vga_text.c`. Keep hexadecimal formatting out of the UART driver.
+
+A new board needs its own integration and validation. Reuse the peripheral driver when its register interface is compatible. Isolate actual hardware differences in a variant or a separate driver. Do not build a device framework for hypothetical boards.
+
+### 38.4 Before merging a port or driver change
+
+- [ ] Can a different board supply its own resources without editing generic peripheral code?
+- [ ] Are driver headers in the driver namespace or private to the driver, with matching build dependencies?
+- [ ] Does each assembly file need its chosen suffix? Are boot probes separate from normal startup?
+- [ ] Does the port document its tested board, boot assumptions and unsupported features?
+- [ ] Do tests check the expected serial output and a failure path, rather than QEMU exit alone?
+- [ ] Do the existing targets still build and pass their regression tests?
 
 ---
 

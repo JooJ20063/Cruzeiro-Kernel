@@ -8,6 +8,7 @@ The project is written mainly in **C and Assembly**.
 
 - **CZK_x86** — 32-bit x86 kernel and current supported development target.
 - **CZK_riscv64** — experimental [QEMU virt boot](#risc-v-boot-and-memory-rv0rv1rv2).
+- **CZK_aarch64** — experimental [EL1 boot on QEMU virt](docs/AARCH64.md).
 - **CZK_x86-64** — experimental source tree, currently frozen while the process model, ABI and userspace architecture are stabilized on x86.
 
 ## RISC-V boot and memory (RV0/RV1/RV2)
@@ -32,6 +33,57 @@ physical frame allocator twice (RV2) before powering off via SBI. No ISO or
 GRUB is required. Use `make ARCH=riscv64 RV_RAM=256M run-serial` to vary
 the default of 128 MiB. The [RV64 tests](docs/RISCV64.md) cover synthetic
 device trees and four RAM sizes in QEMU.
+
+## AArch64 boot (A0)
+
+The experimental **CZK_aarch64** target boots an ELF on QEMU `virt`
+(Cortex-A53, one CPU). No GRUB, firmware image or initrd is required.
+
+```bash
+sudo apt-get install --no-remove --no-install-recommends build-essential gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu qemu-system-arm
+make ARCH=aarch64 check
+make -j4 ARCH=aarch64 test
+make ARCH=aarch64 run-serial
+```
+
+The expected final line is `A0: EL1 STACK BSS DTB UART TRAP OK`.
+QEMU then powers off. See [A0](docs/AARCH64.md) for the boot contract,
+toolchain options and negative exception test.
+
+## Local CI (Linux, no Docker)
+
+Run `make ci-all` in a trusted Git checkout. It builds a temporary copy of
+the working tree (tracked files plus non-ignored new files), so stale objects
+cannot mask failures and your build outputs stay intact. This is **not** a
+security sandbox. It runs x86, RV64 and AArch64 in sequence with 15/10/10
+minute limits. A failed job does not skip the others; any failure returns
+a nonzero status. The temporary copy is removed on exit.
+
+For one architecture, run `make ARCH=x86 ci`, `make ARCH=riscv64 ci` or
+`make ARCH=aarch64 ci` directly in your checkout. These are the same checks
+used in [GitHub Actions](.github/workflows/build.yml). `make ARCH=x86 test`
+runs the host tests, ASan/UBSan, memory regression and initrd boot tests.
+
+Install the toolchains above plus GNU Make, Bash, Git, GNU tar, coreutils,
+ripgrep, Python 3, an x86 compiler with freestanding 32-bit support, binutils,
+GRUB BIOS tools, xorriso, mtools, QEMU x86 and SeaBIOS. Use a writable,
+executable temporary directory. The local runner never installs packages.
+
+Optional on-demand user service (requires a running systemd user manager).
+From the repository root:
+
+```bash
+mkdir -p ~/.config/systemd/user
+install -m 0644 tools/systemd/cruzeiro-ci.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user start cruzeiro-ci.service
+journalctl --user -u cruzeiro-ci.service -n 60 --no-pager
+```
+
+The unit expects `~/kernel`. For another checkout change `WorkingDirectory`
+in the installed copy and reload the user manager. Start waits for the result;
+use `journalctl --user -fu cruzeiro-ci.service` from a second terminal to follow
+progress. No boot trigger, Git hook or self-hosted GitHub runner is installed.
 
 ## Current Status
 

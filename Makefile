@@ -6,7 +6,9 @@ ISO_IMAGE := cruzeiro.iso
 
 include mk/output.mk
 
-ifeq ($(ARCH),riscv64)
+ifeq ($(ARCH),aarch64)
+include mk/aarch64.mk
+else ifeq ($(ARCH),riscv64)
 include mk/riscv64.mk
 else ifeq ($(ARCH),x86)
 include mk/x86.mk
@@ -31,3 +33,5 @@ clean:
 else
 $(error Unsupported ARCH '$(ARCH)'; CZK_x86-64 remains experimental)
 endif
+
+include mk/ci.mk

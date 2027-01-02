@@ -40,49 +40,13 @@ jobs:
             seabios \
             ripgrep
 
-      - name: Sanity checks
+      - name: Build and test x86
         run: |
-          test "$(rg -n '^void kernel_main\(' kernel/core/main.c | wc -l)" -eq 1
-          rg -n '^#define MULTIBOOT2_TAG_END ' include/kernel/multiboot2.h
-          rg -n '^#define MULTIBOOT2_TAG_MMAP ' include/kernel/multiboot2.h
-          rg -n '^#define MULTIBOOT2_MMAP_AVAILABLE ' include/kernel/multiboot2.h
-          rg -n 'struct multiboot2_tag\b' include/kernel/multiboot2.h
-          rg -n 'struct multiboot2_tag_mmap\b' include/kernel/multiboot2.h
-          rg -n 'struct multiboot2_mmap_entry\b' include/kernel/multiboot2.h
-          rg -n '^#include <kernel/multiboot2.h>' kernel/mm/pmm.c
+          make ARCH=x86 clean
+          make ARCH=x86 ci
 
-      - name: Build kernel
-        run: |
-          make clean
-          make
-
-      - name: Freestanding check
-        run: make check
-
-      - name: Verify Multiboot2 image
-        run: |
-          grub-file --is-x86-multiboot2 czk_x86.bin
-
-      - name: Host memory tests
-        run: make -C tests/mm test
-
-      - name: Host memory tests (ASan and UBSan)
-        env:
-          UBSAN_OPTIONS: halt_on_error=1
-        run: make -C tests/mm sanitize
-
-      - name: Build ISO and run x86 memory regression (QEMU TCG)
-        id: mm_qemu
-        timeout-minutes: 5
-        run: make test-mm-qemu
-
-      - name: Verify initrd compatibility and rejected boots (D09)
-        id: initrd_qemu
-        timeout-minutes: 5
-        run: make test-initrd-qemu
-
-      - name: Show serial output on QEMU failure
-        if: failure() && (steps.mm_qemu.outcome == 'failure' || steps.initrd_qemu.outcome == 'failure')
+      - name: Show serial output on x86 failure
+        if: failure()
         run: |
           for log in build/{mm,initrd}-qemu/*.log; do
             test -f "$log" || continue
@@ -105,6 +69,21 @@ jobs:
             gcc-riscv64-unknown-elf binutils-riscv64-unknown-elf qemu-system-misc opensbi
 
       - name: Boot RV64 on virt with OpenSBI
+        run: make -j4 ARCH=riscv64 ci
+
+  aarch64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install AArch64 cross compiler and QEMU
         run: |
-          make ARCH=riscv64 check
-          make -j4 ARCH=riscv64 test
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu qemu-system-arm
+
+      - name: Boot AArch64 on virt and verify exception handling
+        run: make -j4 ARCH=aarch64 ci
