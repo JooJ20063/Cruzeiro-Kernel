@@ -33,3 +33,5 @@ clean:
 else
 $(error Unsupported ARCH '$(ARCH)'; CZK_x86-64 remains experimental)
 endif
+
+include mk/ci.mk

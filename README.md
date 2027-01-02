@@ -50,6 +50,41 @@ The expected final line is `A0: EL1 STACK BSS DTB UART TRAP OK`.
 QEMU then powers off. See [A0](docs/AARCH64.md) for the boot contract,
 toolchain options and negative exception test.
 
+## Local CI (Linux, no Docker)
+
+Run `make ci-all` in a trusted Git checkout. It builds a temporary copy of
+the working tree (tracked files plus non-ignored new files), so stale objects
+cannot mask failures and your build outputs stay intact. This is **not** a
+security sandbox. It runs x86, RV64 and AArch64 in sequence with 15/10/10
+minute limits. A failed job does not skip the others; any failure returns
+a nonzero status. The temporary copy is removed on exit.
+
+For one architecture, run `make ARCH=x86 ci`, `make ARCH=riscv64 ci` or
+`make ARCH=aarch64 ci` directly in your checkout. These are the same checks
+used in [GitHub Actions](.github/workflows/build.yml). `make ARCH=x86 test`
+runs the host tests, ASan/UBSan, memory regression and initrd boot tests.
+
+Install the toolchains above plus GNU Make, Bash, Git, GNU tar, coreutils,
+ripgrep, Python 3, an x86 compiler with freestanding 32-bit support, binutils,
+GRUB BIOS tools, xorriso, mtools, QEMU x86 and SeaBIOS. Use a writable,
+executable temporary directory. The local runner never installs packages.
+
+Optional on-demand user service (requires a running systemd user manager).
+From the repository root:
+
+```bash
+mkdir -p ~/.config/systemd/user
+install -m 0644 tools/systemd/cruzeiro-ci.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user start cruzeiro-ci.service
+journalctl --user -u cruzeiro-ci.service -n 60 --no-pager
+```
+
+The unit expects `~/kernel`. For another checkout change `WorkingDirectory`
+in the installed copy and reload the user manager. Start waits for the result;
+use `journalctl --user -fu cruzeiro-ci.service` from a second terminal to follow
+progress. No boot trigger, Git hook or self-hosted GitHub runner is installed.
+
 ## Current Status
 
 CZK_x86 currently includes:

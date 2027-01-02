@@ -1,0 +1,12 @@
+[Unit]
+Description=Cruzeiro Kernel local CI (x86, RV64, AArch64)
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/kernel
+ExecStart=/usr/bin/make ci-all
+TimeoutStartSec=40min
+NoNewPrivileges=yes
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
